@@ -4,6 +4,7 @@ import { estimatePipelineCost, FALLBACK_PRICING_SNAPSHOT } from "@/lib/pricing";
 import { buildHeuristicStoryboard, syncStoryboardDuration } from "@/lib/storyboard";
 import {
   createRevisionGuard,
+  createWorkflowSyncController,
   isQuoteConsistentWithSelection,
   type QuoteBinding,
 } from "@/lib/workflow-sync";
@@ -180,5 +181,37 @@ describe("Monotonic workflow revision guard, AbortController, and pre-submit har
         storyboard: sbMuse6,
       }),
     ).toBe(false);
+  });
+
+  it("resets generatingScript immediately on user change abort without clearing a newer script request", () => {
+    const controller = createWorkflowSyncController();
+    expect(controller.isGeneratingScript()).toBe(false);
+
+    // Start script regeneration #1
+    const script1 = controller.beginScriptGeneration();
+    expect(controller.isGeneratingScript()).toBe(true);
+    expect(script1.signal.aborted).toBe(false);
+
+    // User switches aspect / edits copy / switches model mid-flight -> aborts script1 & resets generatingScript immediately
+    const userEdit = controller.bumpForUserChange();
+    expect(script1.signal.aborted).toBe(true);
+    expect(controller.isGeneratingScript()).toBe(false);
+    expect(controller.isCurrent(script1.revision)).toBe(false);
+    expect(controller.isCurrent(userEdit.revision)).toBe(true);
+
+    // Start script regeneration #2, then immediately start #3 before #2 finishes
+    const script2 = controller.beginScriptGeneration();
+    expect(controller.isGeneratingScript()).toBe(true);
+    const script3 = controller.beginScriptGeneration();
+    expect(script2.signal.aborted).toBe(true);
+    expect(controller.isGeneratingScript()).toBe(true);
+
+    // Aborted script2's finally runs — MUST NOT clear script3's generatingScript state
+    expect(controller.finishScriptGeneration(script2.revision)).toBe(true);
+    expect(controller.isGeneratingScript()).toBe(true);
+
+    // Only when script3 finishes does generatingScript clear back to false
+    expect(controller.finishScriptGeneration(script3.revision)).toBe(false);
+    expect(controller.isGeneratingScript()).toBe(false);
   });
 });

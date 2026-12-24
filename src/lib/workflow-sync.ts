@@ -44,6 +44,9 @@ export function isQuoteConsistentWithSelection(
   if (sb.resolution !== current.resolution) return false;
   if (sb.totalDurationSec !== current.durationSec) return false;
   if (!Array.isArray(sb.acts) || sb.acts.length !== 3) return false;
+  if (!sb.acts.every((act) => Number.isSafeInteger(act.durationSec) && act.durationSec >= 2)) {
+    return false;
+  }
 
   const actSum = sb.acts.reduce((sum, act) => sum + act.durationSec, 0);
   if (actSum !== current.durationSec) return false;
@@ -87,6 +90,60 @@ export function createRevisionGuard(): RevisionGuard {
         activeController.abort();
         activeController = null;
       }
+    },
+  };
+}
+
+export interface WorkflowSyncController {
+  currentRevision(): number;
+  isGeneratingScript(): boolean;
+  isCurrent(revision: number): boolean;
+  /** Starts a storyboard regeneration request: bumps revision, aborts prior work, marks generatingScript=true. */
+  beginScriptGeneration(): { revision: number; signal: AbortSignal };
+  /** Finishes a storyboard regeneration request: clears generatingScript ONLY if this revision is still the active script revision. */
+  finishScriptGeneration(revision: number): boolean;
+  /** Bumps revision for manual edits/model/aspect/duration changes: aborts prior work and immediately resets generatingScript=false. */
+  bumpForUserChange(): { revision: number; signal: AbortSignal };
+  abortAll(): void;
+}
+
+/**
+ * Shared production state controller used by StudioShell to coordinate
+ * monotonic revisions, AbortController cancellation, and generatingScript lifecycle.
+ */
+export function createWorkflowSyncController(): WorkflowSyncController {
+  const guard = createRevisionGuard();
+  let activeScriptRevision: number | null = null;
+
+  return {
+    currentRevision() {
+      return guard.current();
+    },
+    isGeneratingScript() {
+      return activeScriptRevision !== null;
+    },
+    isCurrent(revision: number) {
+      return guard.isCurrent(revision);
+    },
+    beginScriptGeneration() {
+      const next = guard.bump();
+      activeScriptRevision = next.revision;
+      return next;
+    },
+    finishScriptGeneration(revision: number) {
+      if (activeScriptRevision === revision) {
+        activeScriptRevision = null;
+      }
+      return activeScriptRevision !== null;
+    },
+    bumpForUserChange() {
+      const next = guard.bump();
+      activeScriptRevision = null;
+      return next;
+    },
+    abortAll() {
+      guard.abortAll();
+      activeScriptRevision = null;
     },
   };
 }

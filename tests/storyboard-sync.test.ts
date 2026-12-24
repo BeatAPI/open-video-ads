@@ -149,4 +149,36 @@ describe("Duration, aspect framing, pricing, and render payload synchronization"
     expect(String(body.prompt)).toContain("widescreen 16:9");
     expect(String(body.prompt)).not.toContain("9:16");
   });
+
+  it("preserves a valid custom 3-act split (2/2/5 = 9s) instead of resetting to 3/4/2", () => {
+    const product = SAMPLE_PRODUCTS[0];
+    const base = buildHeuristicStoryboard({
+      product,
+      style: "ugc",
+      aspectRatio: "9:16",
+      model: "muse-video-2",
+      totalDurationSec: 9,
+      sourceMode: "demo",
+    });
+    const custom225 = {
+      ...base,
+      totalDurationSec: 9,
+      acts: [
+        { ...base.acts[0], durationSec: 2 },
+        { ...base.acts[1], durationSec: 2 },
+        { ...base.acts[2], durationSec: 5 },
+      ],
+    };
+
+    const synced = syncStoryboardDuration(custom225, 9, product.brand);
+    expect(synced.acts.map((a) => a.durationSec)).toEqual([2, 2, 5]);
+    expect(synced.totalDurationSec).toBe(9);
+    expect(synced.combinedVideoPrompt).toContain("[0s-2s");
+    expect(synced.combinedVideoPrompt).toContain("[2s-4s");
+    expect(synced.combinedVideoPrompt).toContain("[4s-9s");
+
+    const body = client.buildVideoTaskBody({ storyboard: synced });
+    expect(body.duration).toBe(9);
+    expect(String(body.prompt)).toContain("[4s-9s");
+  });
 });

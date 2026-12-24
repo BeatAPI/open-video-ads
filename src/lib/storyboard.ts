@@ -52,12 +52,13 @@ export function validateThreeActStoryboard(
     }
     if (
       typeof act.durationSec !== "number" ||
-      !Number.isFinite(act.durationSec) ||
-      act.durationSec <= 0
+      !Number.isSafeInteger(act.durationSec) ||
+      act.durationSec < 1 ||
+      act.durationSec > 30
     ) {
       return {
         valid: false,
-        error: `Act ${i + 1} must include a positive numeric durationSec.`,
+        error: `Act ${i + 1} durationSec must be a safe positive integer between 1 and 30.`,
       };
     }
   }
@@ -89,15 +90,19 @@ export function normalizeActsToModelDuration(
       `Storyboard must contain exactly ${REQUIRED_ACT_COUNT} acts (received ${count}).`,
     );
   }
-  const rawSum = acts.reduce(
-    (sum, a) => sum + (Number.isFinite(a.durationSec) ? Math.max(1, Math.round(a.durationSec)) : 0),
-    0,
-  );
+  for (let i = 0; i < acts.length; i += 1) {
+    const d = acts[i]?.durationSec;
+    if (typeof d !== "number" || !Number.isSafeInteger(d) || d < 1 || d > 30) {
+      throw new Error(
+        `Act ${i + 1} durationSec must be a safe positive integer (received ${String(d)}).`,
+      );
+    }
+  }
+  const rawSum = acts.reduce((sum, a) => sum + a.durationSec, 0);
   const target = normalizeDurationForModel(modelId, rawSum);
-  if (rawSum === target && acts.every((a) => Math.round(a.durationSec) >= 2)) {
-    const roundedActs = acts.map((a) => ({ ...a, durationSec: Math.round(a.durationSec) }));
+  if (rawSum === target && acts.every((a) => a.durationSec >= 2)) {
     return {
-      acts: roundedActs,
+      acts: acts.map((a) => ({ ...a })),
       totalDurationSec: target,
     };
   }
@@ -161,12 +166,29 @@ export function syncStoryboardDuration(
   nextTotalDurationSec: number,
   brand?: string,
 ): Storyboard {
-  const [d1, d2, d3] = splitActDurations(nextTotalDurationSec, storyboard.model);
-  const durations = [d1, d2, d3];
-  const nextActs = storyboard.acts.map((act, idx) => ({
-    ...act,
-    durationSec: durations[idx] ?? act.durationSec,
-  }));
+  const targetTotal = normalizeDurationForModel(storyboard.model, nextTotalDurationSec);
+  const currentIsValidThreeActs =
+    storyboard.acts.length === REQUIRED_ACT_COUNT &&
+    storyboard.acts.every(
+      (act) => Number.isSafeInteger(act.durationSec) && act.durationSec >= 2,
+    );
+  const currentSum = currentIsValidThreeActs
+    ? storyboard.acts.reduce((sum, act) => sum + act.durationSec, 0)
+    : -1;
+
+  // Preserve the user's validated 3-act split (e.g. 2/2/5 = 9s) when total duration is unchanged
+  const nextActs =
+    currentIsValidThreeActs && currentSum === targetTotal
+      ? storyboard.acts.map((act) => ({ ...act }))
+      : (() => {
+          const [d1, d2, d3] = splitActDurations(targetTotal, storyboard.model);
+          const durations: [number, number, number] = [d1, d2, d3];
+          return storyboard.acts.map((act, idx) => ({
+            ...act,
+            durationSec: durations[idx] ?? act.durationSec,
+          }));
+        })();
+
   const totalDurationSec = nextActs.reduce((sum, a) => sum + a.durationSec, 0);
   const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
     productTitle: storyboard.productTitle,

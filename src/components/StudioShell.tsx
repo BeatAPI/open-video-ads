@@ -13,6 +13,7 @@ import {
   syncStoryboardDuration,
 } from "@/lib/storyboard";
 import {
+  createWorkflowSyncController,
   isQuoteConsistentWithSelection,
   type QuoteBinding,
 } from "@/lib/workflow-sync";
@@ -84,11 +85,9 @@ export function StudioShell({
   const [generatingScript, setGeneratingScript] = useState(false);
   const [storyboardError, setStoryboardError] = useState<string | null>(null);
 
-  // Single monotonic revision shared across storyboard & pricing requests + abort controllers
-  const workflowRevisionRef = useRef<number>(0);
+  // Shared production workflow controller: monotonic revisions, AbortController cancellation, and generatingScript lifecycle
+  const workflowControllerRef = useRef(createWorkflowSyncController());
   const [workflowRevision, setWorkflowRevision] = useState<number>(0);
-  const storyboardAbortRef = useRef<AbortController | null>(null);
-  const pricingAbortRef = useRef<AbortController | null>(null);
 
   // Step 3 state + resilient polling state
   const [submittingRender, setSubmittingRender] = useState(false);
@@ -101,33 +100,22 @@ export function StudioShell({
   // Idempotency token per workflow revision to guard against double-click / double charge
   const renderKeyRef = useRef<string>("");
 
-  const bumpWorkflowRevision = useCallback((): {
+  const bumpForUserChange = useCallback((): {
     revision: number;
-    storyboardSignal: AbortSignal;
-    pricingSignal: AbortSignal;
+    signal: AbortSignal;
   } => {
-    storyboardAbortRef.current?.abort();
-    pricingAbortRef.current?.abort();
-    const nextRev = workflowRevisionRef.current + 1;
-    workflowRevisionRef.current = nextRev;
-    setWorkflowRevision(nextRev);
-    const sbController = new AbortController();
-    const prController = new AbortController();
-    storyboardAbortRef.current = sbController;
-    pricingAbortRef.current = prController;
-    renderKeyRef.current = `ova_r${nextRev}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    return {
-      revision: nextRev,
-      storyboardSignal: sbController.signal,
-      pricingSignal: prController.signal,
-    };
+    const next = workflowControllerRef.current.bumpForUserChange();
+    setWorkflowRevision(next.revision);
+    setGeneratingScript(workflowControllerRef.current.isGeneratingScript());
+    renderKeyRef.current = `ova_r${next.revision}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    return next;
   }, []);
 
   // Abort any in-flight storyboard/pricing requests on unmount
   useEffect(() => {
+    const controller = workflowControllerRef.current;
     return () => {
-      storyboardAbortRef.current?.abort();
-      pricingAbortRef.current?.abort();
+      controller.abortAll();
     };
   }, []);
 
@@ -215,14 +203,14 @@ export function StudioShell({
         const res = await apiFetch(`/api/pricing?${qs.toString()}`, {
           signal: params.signal,
         });
-        if (params.revision !== workflowRevisionRef.current) return;
+        if (!workflowControllerRef.current.isCurrent(params.revision)) return;
         if (!res.ok) {
           throw new Error(
             `Pricing refresh failed (HTTP ${res.status}). Retry pricing so the cost matches your current settings.`,
           );
         }
         const data = (await res.json()) as { estimate?: CostEstimate };
-        if (params.revision !== workflowRevisionRef.current) return;
+        if (!workflowControllerRef.current.isCurrent(params.revision)) return;
         if (!data.estimate) {
           throw new Error("Pricing API returned an empty estimate.");
         }
@@ -236,7 +224,7 @@ export function StudioShell({
         });
         setPricingStatus("ready");
       } catch (err) {
-        if (isAbortError(err) || params.revision !== workflowRevisionRef.current) {
+        if (isAbortError(err) || !workflowControllerRef.current.isCurrent(params.revision)) {
           return;
         }
         setQuoteBinding(null);
@@ -260,8 +248,10 @@ export function StudioShell({
       resolution: VideoResolution;
       durationSec: number;
     }) => {
-      const { revision, storyboardSignal } = bumpWorkflowRevision();
+      const { revision, signal } = workflowControllerRef.current.beginScriptGeneration();
+      setWorkflowRevision(revision);
       setGeneratingScript(true);
+      renderKeyRef.current = `ova_r${revision}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       setStoryboardError(null);
       setPricingStatus("loading");
       setPricingError(null);
@@ -271,16 +261,16 @@ export function StudioShell({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(params),
-          signal: storyboardSignal,
+          signal,
         });
-        if (revision !== workflowRevisionRef.current) return;
+        if (!workflowControllerRef.current.isCurrent(revision)) return;
         const data = (await res.json()) as {
           storyboard?: Storyboard;
           estimate?: CostEstimate;
           mode?: AppMode;
           error?: string;
         };
-        if (revision !== workflowRevisionRef.current) return;
+        if (!workflowControllerRef.current.isCurrent(revision)) return;
         if (!res.ok || !data.storyboard) {
           throw new Error(data.error || "Failed to generate storyboard.");
         }
@@ -305,7 +295,7 @@ export function StudioShell({
         }
         if (data.mode) setMode(data.mode);
       } catch (err) {
-        if (isAbortError(err) || revision !== workflowRevisionRef.current) {
+        if (isAbortError(err) || !workflowControllerRef.current.isCurrent(revision)) {
           return;
         }
         setQuoteBinding(null);
@@ -315,17 +305,17 @@ export function StudioShell({
           err instanceof Error ? err.message : "Failed to generate storyboard.",
         );
       } finally {
-        if (revision === workflowRevisionRef.current) {
-          setGeneratingScript(false);
-        }
+        const stillGenerating =
+          workflowControllerRef.current.finishScriptGeneration(revision);
+        setGeneratingScript(stillGenerating);
       }
     },
-    [apiFetch, bumpWorkflowRevision],
+    [apiFetch],
   );
 
   // Step 1 handler
   const handleExtract = async (targetUrl: string) => {
-    bumpWorkflowRevision();
+    bumpForUserChange();
     setExtracting(true);
     setExtractError(null);
     try {
@@ -370,10 +360,10 @@ export function StudioShell({
         durationSec,
       });
     } else {
-      const { revision, pricingSignal } = bumpWorkflowRevision();
+      const { revision, signal } = bumpForUserChange();
       await refreshPricing({
         revision,
-        signal: pricingSignal,
+        signal,
         model,
         resolution,
         durationSec: storyboard.totalDurationSec,
@@ -382,7 +372,7 @@ export function StudioShell({
     }
   };
 
-  // Parameter change handlers in Step 2 — every change bumps workflowRevision and aborts stale in-flight requests
+  // Parameter change handlers in Step 2 — every user change bumps revision, aborts stale requests, and resets generatingScript
   const handleChangeStyle = (nextStyle: AdStyleId) => {
     setStyle(nextStyle);
     if (product) {
@@ -400,12 +390,12 @@ export function StudioShell({
   const handleChangeAspect = (nextAspect: AspectRatio) => {
     setAspectRatio(nextAspect);
     if (storyboard) {
-      const { revision, pricingSignal } = bumpWorkflowRevision();
+      const { revision, signal } = bumpForUserChange();
       const synced = syncStoryboardAspectRatio(storyboard, nextAspect, product?.brand);
       setStoryboard(synced);
       void refreshPricing({
         revision,
-        signal: pricingSignal,
+        signal,
         model: synced.model,
         resolution: synced.resolution,
         durationSec: synced.totalDurationSec,
@@ -419,8 +409,7 @@ export function StudioShell({
     const nextRes = opt.supportedResolutions.includes(resolution)
       ? resolution
       : opt.defaultResolution;
-    const { revision, pricingSignal } = bumpWorkflowRevision();
-    setGeneratingScript(false);
+    const { revision, signal } = bumpForUserChange();
     setModel(nextModel);
     setResolution(nextRes);
 
@@ -439,7 +428,7 @@ export function StudioShell({
       setStoryboard(updated);
       void refreshPricing({
         revision,
-        signal: pricingSignal,
+        signal,
         model: nextModel,
         resolution: nextRes,
         durationSec: updated.totalDurationSec,
@@ -449,7 +438,7 @@ export function StudioShell({
     }
     void refreshPricing({
       revision,
-      signal: pricingSignal,
+      signal,
       model: nextModel,
       resolution: nextRes,
       durationSec: effectiveDuration,
@@ -458,8 +447,7 @@ export function StudioShell({
   };
 
   const handleChangeResolution = (nextRes: VideoResolution) => {
-    const { revision, pricingSignal } = bumpWorkflowRevision();
-    setGeneratingScript(false);
+    const { revision, signal } = bumpForUserChange();
     setResolution(nextRes);
     const effectiveDuration = storyboard?.totalDurationSec ?? durationSec;
     if (storyboard) {
@@ -467,7 +455,7 @@ export function StudioShell({
     }
     void refreshPricing({
       revision,
-      signal: pricingSignal,
+      signal,
       model,
       resolution: nextRes,
       durationSec: effectiveDuration,
@@ -476,15 +464,14 @@ export function StudioShell({
   };
 
   const handleChangeDuration = (nextDuration: number) => {
-    const { revision, pricingSignal } = bumpWorkflowRevision();
-    setGeneratingScript(false);
+    const { revision, signal } = bumpForUserChange();
     if (storyboard) {
       const synced = syncStoryboardDuration(storyboard, nextDuration, product?.brand);
       setDurationSec(synced.totalDurationSec);
       setStoryboard(synced);
       void refreshPricing({
         revision,
-        signal: pricingSignal,
+        signal,
         model: synced.model,
         resolution: synced.resolution,
         durationSec: synced.totalDurationSec,
@@ -495,7 +482,7 @@ export function StudioShell({
     setDurationSec(nextDuration);
     void refreshPricing({
       revision,
-      signal: pricingSignal,
+      signal,
       model,
       resolution,
       durationSec: nextDuration,
@@ -505,13 +492,13 @@ export function StudioShell({
 
   const handleUpdateStoryboard = (next: Storyboard) => {
     const durationChanged = next.totalDurationSec !== durationSec;
-    const { revision, pricingSignal } = bumpWorkflowRevision();
+    const { revision, signal } = bumpForUserChange();
     setStoryboard(next);
     setDurationSec(next.totalDurationSec);
     if (durationChanged || !quoteBinding) {
       void refreshPricing({
         revision,
-        signal: pricingSignal,
+        signal,
         model: next.model,
         resolution: next.resolution,
         durationSec: next.totalDurationSec,
@@ -560,8 +547,9 @@ export function StudioShell({
   const handleSubmitRender = async () => {
     if (!storyboard || !product || submittingRender) return;
 
+    const currentRev = workflowControllerRef.current.currentRevision();
     const currentSnapshot = {
-      revision: workflowRevisionRef.current,
+      revision: currentRev,
       model,
       resolution,
       durationSec,
@@ -581,10 +569,10 @@ export function StudioShell({
     setStoryboardError(null);
 
     if (!renderKeyRef.current) {
-      renderKeyRef.current = `ova_r${workflowRevisionRef.current}_${Date.now()}`;
+      renderKeyRef.current = `ova_r${currentRev}_${Date.now()}`;
     }
 
-    // Hard-bind submission payload to the verified current UI selection
+    // Hard-bind submission payload to verified current UI selection while preserving valid 3-act split (e.g. 2/2/5)
     const lockedStoryboard: Storyboard = syncStoryboardAspectRatio(
       syncStoryboardDuration(
         {
@@ -971,10 +959,10 @@ export function StudioShell({
             onChangeResolution={handleChangeResolution}
             onChangeDuration={handleChangeDuration}
             onRetryPricing={() => {
-              const { revision, pricingSignal } = bumpWorkflowRevision();
+              const { revision, signal } = bumpForUserChange();
               void refreshPricing({
                 revision,
-                signal: pricingSignal,
+                signal,
                 model,
                 resolution,
                 durationSec: storyboard?.totalDurationSec ?? durationSec,
@@ -1008,7 +996,7 @@ export function StudioShell({
             onRetryPolling={handleRetryPolling}
             onBackToStoryboard={() => setStep(2)}
             onStartOver={() => {
-              bumpWorkflowRevision();
+              bumpForUserChange();
               setStep(1);
               setRenderTask(null);
               setPollErrorCount(0);

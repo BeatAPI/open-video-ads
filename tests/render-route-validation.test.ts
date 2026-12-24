@@ -92,6 +92,39 @@ describe("/api/render 3-act enforcement & strict pricing/submission duration par
     ).toThrow(/exactly 3 acts/i);
   });
 
+  it("rejects fractional non-integer act durations (e.g. 2.5s) with HTTP 400", async () => {
+    const base = buildHeuristicStoryboard({
+      product,
+      style: "ugc",
+      aspectRatio: "9:16",
+      model: "muse-video-2",
+      totalDurationSec: 9,
+      sourceMode: "demo",
+    });
+
+    const fractionalActs = base.acts.map((act, idx) =>
+      idx === 0 ? { ...act, durationSec: 2.5 } : act,
+    );
+
+    const res = await renderPost(
+      makeRequest({
+        product,
+        storyboard: {
+          ...base,
+          acts: fractionalActs,
+        },
+      }),
+    );
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { code?: string; error?: string };
+    expect(json.code).toBe("invalid_storyboard_acts");
+    expect(json.error).toMatch(/integer/i);
+
+    expect(() =>
+      normalizeActsToModelDuration(fractionalActs, "muse-video-2"),
+    ).toThrow(/integer/i);
+  });
+
   it("guarantees exact duration parity between pricing, BeatAPI task payload, and /api/render across any 3-act durations", async () => {
     const client = new BeatApiClient({
       apiKey: "test-key",
