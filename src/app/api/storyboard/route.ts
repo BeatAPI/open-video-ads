@@ -1,14 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { enforceLiveApiGuard } from "@/lib/access-guard";
 import {
-  BeatApiClient,
-  BeatApiError,
+  guardLiveRequest,
+  toSanitizedErrorResponse,
+} from "@/lib/api-route-helpers";
+import {
+  createStoryboardAndEstimate,
   getServerBeatApiConfig,
-  sanitizeErrorCode,
-  sanitizeSensitiveText,
 } from "@/lib/beatapi-client";
-import { generateDemoStoryboard } from "@/lib/demo-engine";
-import { estimatePipelineCost, fetchBeatApiPricing } from "@/lib/pricing";
 import type {
   AdStyleId,
   AspectRatio,
@@ -40,17 +38,17 @@ export async function POST(request: NextRequest) {
   try {
     body = (await request.json()) as typeof body;
   } catch {
-    return NextResponse.json(
-      { error: "Request body must be valid JSON." },
-      { status: 400 },
-    );
+    return NextResponse.json({ error: "Request body must be valid JSON." }, { status: 400 });
   }
 
   if (!body.product || typeof body.product.title !== "string" || !body.product.title.trim()) {
-    return NextResponse.json(
-      { error: "Missing valid product brief." },
-      { status: 400 },
-    );
+    return NextResponse.json({ error: "Missing valid product brief." }, { status: 400 });
+  }
+
+  const config = getServerBeatApiConfig();
+  if (config) {
+    const blocked = guardLiveRequest(request, "storyboard");
+    if (blocked) return blocked;
   }
 
   const style: AdStyleId = ALLOWED_STYLES.has(body.style as AdStyleId)
@@ -71,74 +69,21 @@ export async function POST(request: NextRequest) {
       ? Math.max(6, Math.min(15, Math.round(body.durationSec)))
       : 9;
 
-  const config = getServerBeatApiConfig();
-  if (config) {
-    const guard = enforceLiveApiGuard({
-      headers: request.headers,
-      scope: "storyboard",
-    });
-    if (!guard.allowed) {
-      return NextResponse.json(
-        { error: guard.error, code: guard.code },
-        {
-          status: guard.status ?? 429,
-          headers: guard.retryAfterSeconds
-            ? { "Retry-After": String(guard.retryAfterSeconds) }
-            : undefined,
-        },
-      );
-    }
-  }
-
-  const pricingTable = await fetchBeatApiPricing();
-
   try {
-    const storyboard = config
-      ? await new BeatApiClient(config).generateStoryboard({
-          product: body.product,
-          style,
-          aspectRatio,
-          model,
-          resolution,
-          totalDurationSec: durationSec,
-        })
-      : generateDemoStoryboard({
-          product: body.product,
-          style,
-          aspectRatio,
-          model,
-          resolution,
-          totalDurationSec: durationSec,
-        });
-
-    const estimate = estimatePipelineCost({
-      model: storyboard.model,
-      resolution: storyboard.resolution,
-      durationSec: storyboard.totalDurationSec,
-      scriptModel: storyboard.scriptModel,
-      pricingTable,
-      includeWebRead: !body.product.sampleId,
+    const { storyboard, estimate } = await createStoryboardAndEstimate({
+      config,
+      product: body.product,
+      style,
+      aspectRatio,
+      model,
+      resolution,
+      durationSec,
     });
-
-    return NextResponse.json({
-      storyboard,
-      estimate,
-      mode: config ? "live" : "demo",
-    });
+    return NextResponse.json({ storyboard, estimate, mode: config ? "live" : "demo" });
   } catch (err) {
-    if (err instanceof BeatApiError) {
-      return NextResponse.json(
-        {
-          error: sanitizeSensitiveText(err.message, config?.apiKey),
-          code: sanitizeErrorCode(err.code, config?.apiKey),
-          retryable: err.retryable,
-        },
-        { status: err.status >= 400 && err.status < 600 ? err.status : 502 },
-      );
-    }
-    return NextResponse.json(
-      { error: "Failed to generate storyboard." },
-      { status: 500 },
-    );
+    return toSanitizedErrorResponse(err, {
+      apiKey: config?.apiKey,
+      fallbackMessage: "Failed to generate storyboard.",
+    });
   }
 }

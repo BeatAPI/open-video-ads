@@ -1,12 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { enforceLiveApiGuard } from "@/lib/access-guard";
 import {
-  BeatApiClient,
-  BeatApiError,
-  getServerBeatApiConfig,
-  sanitizeErrorCode,
-  sanitizeSensitiveText,
-} from "@/lib/beatapi-client";
+  guardLiveRequest,
+  toSanitizedErrorResponse,
+} from "@/lib/api-route-helpers";
+import { BeatApiClient, getServerBeatApiConfig } from "@/lib/beatapi-client";
 import {
   createDemoRenderTask,
   DemoIdempotencyConflictError,
@@ -27,10 +24,7 @@ export async function POST(request: NextRequest) {
   try {
     body = (await request.json()) as typeof body;
   } catch {
-    return NextResponse.json(
-      { error: "Request body must be valid JSON." },
-      { status: 400 },
-    );
+    return NextResponse.json({ error: "Request body must be valid JSON." }, { status: 400 });
   }
 
   const storyboardCheck = validateThreeActStoryboard(body.storyboard);
@@ -49,23 +43,21 @@ export async function POST(request: NextRequest) {
     0,
     255,
   );
-
+  const referenceImageUrl = body.referenceImageUrl ?? body.product?.selectedImage ?? null;
   const config = getServerBeatApiConfig();
+
   if (!config) {
     try {
       const task = createDemoRenderTask({
         storyboard: body.storyboard,
         product: body.product,
-        referenceImageUrl: body.referenceImageUrl ?? body.product?.selectedImage ?? null,
+        referenceImageUrl,
         idempotencyKey,
       });
       return NextResponse.json({ task, mode: "demo" }, { status: 201 });
     } catch (err) {
       if (err instanceof DemoIdempotencyConflictError) {
-        return NextResponse.json(
-          { error: err.message, code: err.code },
-          { status: 409 },
-        );
+        return NextResponse.json({ error: err.message, code: err.code }, { status: 409 });
       }
       return NextResponse.json(
         { error: "Failed to create demo render task." },
@@ -74,44 +66,20 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  const guard = enforceLiveApiGuard({
-    headers: request.headers,
-    scope: "render",
-  });
-  if (!guard.allowed) {
-    return NextResponse.json(
-      { error: guard.error, code: guard.code },
-      {
-        status: guard.status ?? 429,
-        headers: guard.retryAfterSeconds
-          ? { "Retry-After": String(guard.retryAfterSeconds) }
-          : undefined,
-      },
-    );
-  }
+  const blocked = guardLiveRequest(request, "render");
+  if (blocked) return blocked;
 
   try {
-    const client = new BeatApiClient(config);
-    const task = await client.createVideoTask({
+    const task = await new BeatApiClient(config).createVideoTask({
       storyboard: body.storyboard,
-      referenceImageUrl: body.referenceImageUrl ?? body.product?.selectedImage ?? null,
+      referenceImageUrl,
       idempotencyKey,
     });
     return NextResponse.json({ task, mode: "live" }, { status: 201 });
   } catch (err) {
-    if (err instanceof BeatApiError) {
-      return NextResponse.json(
-        {
-          error: sanitizeSensitiveText(err.message, config.apiKey),
-          code: sanitizeErrorCode(err.code, config.apiKey),
-          retryable: err.retryable,
-        },
-        { status: err.status >= 400 && err.status < 600 ? err.status : 502 },
-      );
-    }
-    return NextResponse.json(
-      { error: "Failed to submit video render task." },
-      { status: 500 },
-    );
+    return toSanitizedErrorResponse(err, {
+      apiKey: config.apiKey,
+      fallbackMessage: "Failed to submit video render task.",
+    });
   }
 }

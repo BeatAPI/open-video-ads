@@ -103,4 +103,29 @@ describe("BeatAPI live pricing & cost estimator", () => {
     );
     expect(BEATAPI_LINKS.seedance26).toBe("https://beatapi.io/seedance-2.6-api");
   });
+
+  it("marks estimate source as fallback (never live) when /v1/pricing is missing the selected model spec", () => {
+    const partialLiveTable = {
+      checkedAt: "2026-12-24",
+      source: "live" as const,
+      specsById: {
+        // Only text model exists; selected video model muse-video-2-720p is missing
+        "deepseek-v4.1-flash-input": { beatapiUsd: 0.075, spec: "Input · per 1M tokens" },
+        "deepseek-v4.1-flash-output": { beatapiUsd: 0.3, spec: "Output · per 1M tokens" },
+      },
+    };
+
+    const estimate = estimatePipelineCost({
+      model: "muse-video-2",
+      resolution: "720p",
+      durationSec: 9,
+      pricingTable: partialLiveTable,
+      includeWebRead: false,
+    });
+
+    expect(estimate.source).toBe("fallback");
+    expect(estimate.breakdown.find((b) => b.step === "render")?.source).toBe(
+      "fallback_snapshot",
+    );
+  });
 });

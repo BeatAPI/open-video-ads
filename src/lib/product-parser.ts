@@ -191,7 +191,7 @@ export function parseProductFromMarkdown(params: {
 
   const summary =
     proseLines[0] ??
-    `${title} by ${brand} — crafted for effortless everyday performance and clear visual differentiation.`;
+    `Generic draft summary for ${title} (${brand}) — edit with verified product copy before rendering.`;
 
   const sellingPoints = Array.from(new Set(bulletCandidates)).slice(0, 4);
   if (sellingPoints.length < 3) {
@@ -205,9 +205,9 @@ export function parseProductFromMarkdown(params: {
   }
   while (sellingPoints.length < 3) {
     const fallbacks = [
-      `Engineered by ${brand} for reliable daily use`,
-      `Clear product positioning built for thumb-stopping short-form video`,
-      `Fast setup and immediate visual proof within the first 3 seconds`,
+      `Template placeholder: add ${title}'s primary verified feature`,
+      `Template placeholder: add ${brand}'s standout proof point or spec`,
+      `Template placeholder: add clear offer, pricing, or call to action`,
     ];
     sellingPoints.push(fallbacks[sellingPoints.length]);
   }

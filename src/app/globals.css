@@ -2,14 +2,7 @@
 
 :root {
   --bg-canvas: #fafafa;
-  --bg-surface: #ffffff;
-  --border-subtle: #e5e7eb;
-  --border-strong: #d1d5db;
   --text-primary: #111827;
-  --text-secondary: #4b5563;
-  --text-muted: #6b7280;
-  --accent-ink: #111827;
-  --accent-emerald: #059669;
 }
 
 * {

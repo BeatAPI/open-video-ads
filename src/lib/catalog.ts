@@ -4,10 +4,12 @@ export const BEATAPI_LINKS = {
   home: "https://beatapi.io",
   docs: "https://beatapi.io/docs",
   apiKeys: "https://beatapi.io/dashboard/apikeys",
+  skillMd: "https://beatapi.io/SKILL.md",
   pricing: "https://beatapi.io/pricing",
   pricingApi: "https://api.beatapi.io/v1/pricing",
   museVideo2: "https://beatapi.io/muse-video-2-api",
   seedance26: "https://beatapi.io/seedance-2.6-api",
+  nanoBanana3: "https://beatapi.io/nano-banana-3-api",
 } as const;
 
 export const VIDEO_MODELS: VideoModelOption[] = [

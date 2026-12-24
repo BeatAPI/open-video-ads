@@ -304,7 +304,7 @@ export function StoryboardStep({
                 3-Act Storyboard & Native Voiceover
               </h3>
               <p className="mt-0.5 text-xs text-[#6B7280]">
-                Every field is editable before rendering. Changes update the final video & audio prompts immediately.
+                Visual direction, camera movement, and spoken audio feed directly into the video prompt. On-screen caption beats are for the Demo preview overlay only.
               </p>
             </div>
             <button
@@ -394,7 +394,7 @@ export function StoryboardStep({
                     </div>
                     <div>
                       <label className="text-[11px] font-medium text-[#6B7280]">
-                        On-Screen Caption Beat
+                        On-Screen Caption (Preview overlay only)
                       </label>
                       <input
                         type="text"
@@ -563,33 +563,6 @@ export function StoryboardStep({
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
               Idempotency-Key protected against accidental double charges
             </div>
-          </section>
-
-          {/* 3-in-1 Advantage Card */}
-          <section className="rounded-2xl border border-[#E5E7EB] bg-white p-5">
-            <div className="text-xs font-semibold tracking-wide text-[#111827] uppercase">
-              Why 1 BeatAPI Key
-            </div>
-            <ul className="mt-3 space-y-2 text-xs text-[#4B5563]">
-              <li className="flex items-start gap-2">
-                <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-600" />
-                <span>
-                  <strong className="text-[#111827]">Web Read</strong> — replaces separate scraping API subscriptions.
-                </span>
-              </li>
-              <li className="flex items-start gap-2">
-                <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-600" />
-                <span>
-                  <strong className="text-[#111827]">OpenAI-compatible LLM</strong> — generates structured 3-act direct-response scripts.
-                </span>
-              </li>
-              <li className="flex items-start gap-2">
-                <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-600" />
-                <span>
-                  <strong className="text-[#111827]">Native-Audio Video</strong> — renders visuals + voiceover in one call via Muse Video 2 or Seedance 2.6.
-                </span>
-              </li>
-            </ul>
           </section>
         </div>
       </aside>

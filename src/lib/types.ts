@@ -44,6 +44,7 @@ export interface StoryboardAct {
 export interface Storyboard {
   productUrl: string;
   productTitle: string;
+  brand?: string;
   style: AdStyleId;
   aspectRatio: AspectRatio;
   model: VideoModelId;

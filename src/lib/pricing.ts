@@ -213,14 +213,27 @@ export function estimatePipelineCost(params: {
     breakdown.reduce((sum, item) => sum + item.estimatedUsd, 0),
   );
 
+  // Only report "live" when the selected video model AND script model prices were actually present in /v1/pricing.
+  const effectiveSource: "live" | "fallback" =
+    params.pricingTable.source === "live" &&
+    videoSource === "live_pricing" &&
+    llmSource === "live_pricing"
+      ? "live"
+      : "fallback";
+
   return {
     totalUsd,
     currency: "USD",
-    checkedAt: params.pricingTable.checkedAt,
-    source: params.pricingTable.source,
+    checkedAt:
+      effectiveSource === "live"
+        ? params.pricingTable.checkedAt
+        : FALLBACK_PRICING_SNAPSHOT.checkedAt,
+    source: effectiveSource,
     pricingUrl: BEATAPI_LINKS.pricingApi,
     breakdown,
     disclaimer:
-      "Pre-render estimate derived from BeatAPI live pricing (/v1/pricing) and Web Search billing docs. Actual settlement appears in task.usage.credits_settled; failed video tasks are refunded automatically.",
+      effectiveSource === "live"
+        ? "Pre-render estimate derived from BeatAPI live pricing (/v1/pricing) and Web Search billing docs. Actual settlement appears in task.usage.credits_settled; failed video tasks are refunded automatically."
+        : "Estimated using BeatAPI pricing snapshot fallback because one or more selected model specs were missing or unreachable in /v1/pricing. Actual settlement appears in task.usage.credits_settled.",
   };
 }

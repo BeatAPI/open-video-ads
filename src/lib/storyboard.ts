@@ -74,10 +74,7 @@ export function splitActDurations(
   const act3 = Math.max(2, Math.round(clamped * 0.25));
   const act2 = Math.max(2, clamped - act1 - act3);
   const diff = act1 + act2 + act3 - clamped;
-  if (diff !== 0) {
-    return [act1, Math.max(2, act2 - diff), act3];
-  }
-  return [act1, act2, act3];
+  return diff !== 0 ? [act1, Math.max(2, act2 - diff), act3] : [act1, act2, act3];
 }
 
 export function normalizeActsToModelDuration(
@@ -101,19 +98,11 @@ export function normalizeActsToModelDuration(
   const rawSum = acts.reduce((sum, a) => sum + a.durationSec, 0);
   const target = normalizeDurationForModel(modelId, rawSum);
   if (rawSum === target && acts.every((a) => a.durationSec >= 2)) {
-    return {
-      acts: acts.map((a) => ({ ...a })),
-      totalDurationSec: target,
-    };
+    return { acts: acts.map((a) => ({ ...a })), totalDurationSec: target };
   }
-  const [d1, d2, d3] = splitActDurations(target, modelId);
-  const split: [number, number, number] = [d1, d2, d3];
-  const normalizedActs = [0, 1, 2].map((idx) => ({
-    ...acts[idx],
-    durationSec: split[idx],
-  }));
+  const split = splitActDurations(target, modelId);
   return {
-    acts: normalizedActs,
+    acts: [0, 1, 2].map((idx) => ({ ...acts[idx], durationSec: split[idx] })),
     totalDurationSec: target,
   };
 }
@@ -161,50 +150,69 @@ export function composeVideoPromptFromActs(params: {
   return { combinedVideoPrompt, audioDirection };
 }
 
+function resolveBrand(storyboard: Storyboard, brand?: string): string {
+  return (
+    brand?.trim() ||
+    storyboard.brand?.trim() ||
+    storyboard.productTitle.split(" ")[0] ||
+    "Brand"
+  );
+}
+
+/** Shared helper to keep acts, totalDurationSec, brand, and prompts synchronized. */
+function rebuildStoryboard(
+  base: Storyboard,
+  acts: StoryboardAct[],
+  brand?: string,
+): Storyboard {
+  const resolvedBrand = resolveBrand(base, brand);
+  const totalDurationSec = acts.reduce((sum, a) => sum + a.durationSec, 0);
+  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
+    productTitle: base.productTitle,
+    brand: resolvedBrand,
+    style: base.style,
+    aspectRatio: base.aspectRatio,
+    acts,
+  });
+
+  return {
+    ...base,
+    brand: resolvedBrand,
+    acts,
+    totalDurationSec,
+    combinedVideoPrompt,
+    audioDirection,
+  };
+}
+
 export function syncStoryboardDuration(
   storyboard: Storyboard,
   nextTotalDurationSec: number,
   brand?: string,
 ): Storyboard {
   const targetTotal = normalizeDurationForModel(storyboard.model, nextTotalDurationSec);
-  const currentIsValidThreeActs =
+  const validThree =
     storyboard.acts.length === REQUIRED_ACT_COUNT &&
     storyboard.acts.every(
       (act) => Number.isSafeInteger(act.durationSec) && act.durationSec >= 2,
     );
-  const currentSum = currentIsValidThreeActs
+  const currentSum = validThree
     ? storyboard.acts.reduce((sum, act) => sum + act.durationSec, 0)
     : -1;
 
-  // Preserve the user's validated 3-act split (e.g. 2/2/5 = 9s) when total duration is unchanged
+  // Preserve valid custom 3-act splits (e.g. 2/2/5 = 9s) when total duration is unchanged
   const nextActs =
-    currentIsValidThreeActs && currentSum === targetTotal
+    validThree && currentSum === targetTotal
       ? storyboard.acts.map((act) => ({ ...act }))
       : (() => {
-          const [d1, d2, d3] = splitActDurations(targetTotal, storyboard.model);
-          const durations: [number, number, number] = [d1, d2, d3];
+          const split = splitActDurations(targetTotal, storyboard.model);
           return storyboard.acts.map((act, idx) => ({
             ...act,
-            durationSec: durations[idx] ?? act.durationSec,
+            durationSec: split[idx] ?? act.durationSec,
           }));
         })();
 
-  const totalDurationSec = nextActs.reduce((sum, a) => sum + a.durationSec, 0);
-  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
-    productTitle: storyboard.productTitle,
-    brand: brand || storyboard.productTitle.split(" ")[0] || "Brand",
-    style: storyboard.style,
-    aspectRatio: storyboard.aspectRatio,
-    acts: nextActs,
-  });
-
-  return {
-    ...storyboard,
-    totalDurationSec,
-    acts: nextActs,
-    combinedVideoPrompt,
-    audioDirection,
-  };
+  return rebuildStoryboard(storyboard, nextActs, brand);
 }
 
 export function syncStoryboardAspectRatio(
@@ -212,20 +220,11 @@ export function syncStoryboardAspectRatio(
   nextAspectRatio: AspectRatio,
   brand?: string,
 ): Storyboard {
-  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
-    productTitle: storyboard.productTitle,
-    brand: brand || storyboard.productTitle.split(" ")[0] || "Brand",
-    style: storyboard.style,
-    aspectRatio: nextAspectRatio,
-    acts: storyboard.acts,
-  });
-
-  return {
-    ...storyboard,
-    aspectRatio: nextAspectRatio,
-    combinedVideoPrompt,
-    audioDirection,
-  };
+  return rebuildStoryboard(
+    { ...storyboard, aspectRatio: nextAspectRatio },
+    storyboard.acts,
+    brand,
+  );
 }
 
 export function updateStoryboardAct(
@@ -243,25 +242,35 @@ export function updateStoryboardAct(
     return { ...act, ...patch, durationSec: nextDuration };
   });
 
-  const { acts: normalizedActs, totalDurationSec } = normalizeActsToModelDuration(
+  const { acts: normalizedActs } = normalizeActsToModelDuration(
     patchedActs,
     storyboard.model,
   );
-  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
-    productTitle: storyboard.productTitle,
-    brand: brand || storyboard.productTitle.split(" ")[0] || "Brand",
-    style: storyboard.style,
-    aspectRatio: storyboard.aspectRatio,
-    acts: normalizedActs,
-  });
+  return rebuildStoryboard(storyboard, normalizedActs, brand);
+}
 
-  return {
-    ...storyboard,
-    acts: normalizedActs,
-    totalDurationSec,
-    combinedVideoPrompt,
-    audioDirection,
-  };
+const TRAILING_STOP_WORDS = new Set([
+  "a", "an", "the", "of", "in", "on", "to", "for", "with", "at", "by", "from", "out", "and", "or", "that", "as",
+]);
+
+function compactPhrase(text: string, maxWords: number): string {
+  const clean = text
+    .replace(/^Template placeholder:\s*/i, "")
+    .split(/\s+[—–]\s+|,\s+|\s+with\s+|\s+for\s+/i)[0]
+    .replace(/\s+/g, " ")
+    .trim();
+  const words = clean.split(" ").filter(Boolean);
+  let slice = words.length <= maxWords ? words : words.slice(0, maxWords);
+  while (slice.length > 2 && TRAILING_STOP_WORDS.has(slice[slice.length - 1].toLowerCase())) {
+    slice = slice.slice(0, -1);
+  }
+  return slice.join(" ").replace(/[.,;:\-]+$/, "");
+}
+
+function lowerFirstIfSafe(text: string): string {
+  // Preserve acronyms like USB-C / ANC / Grade-1 / numbers
+  if (/^[A-Z0-9]{2,}|^\d/.test(text)) return text;
+  return text.charAt(0).toLowerCase() + text.slice(1);
 }
 
 export function buildHeuristicStoryboard(params: {
@@ -283,17 +292,24 @@ export function buildHeuristicStoryboard(params: {
   const [d1, d2, d3] = splitActDurations(params.totalDurationSec, params.model);
   const totalDurationSec = d1 + d2 + d3;
 
-  const point1 =
-    params.product.sellingPoints[0] ?? `${params.product.title} delivers instant performance`;
-  const point2 =
-    params.product.sellingPoints[1] ?? `Built by ${params.product.brand} for daily reliability`;
+  const shortTitle = compactPhrase(params.product.title, 4);
+  const point1Full =
+    params.product.sellingPoints[0] ?? `${params.product.title} key product highlight`;
+  const point2Full =
+    params.product.sellingPoints[1] ?? `Designed by ${params.product.brand}`;
+  const shortPoint1 = compactPhrase(point1Full, 4);
+  const shortPoint2 = compactPhrase(point2Full, 4);
   const priceTag =
     params.product.price && params.product.price !== "See product page"
-      ? ` — ${params.product.price}`
+      ? ` at ${params.product.price}`
+      : "";
+  const overlayPrice =
+    params.product.price && params.product.price !== "See product page"
+      ? ` · ${params.product.price}`
       : "";
 
+  // Natural speaking pace (~18-24 spoken words for a 9s ad, zero fabricated personal testimonials)
   let acts: StoryboardAct[];
-
   if (params.style === "studio") {
     acts = [
       {
@@ -301,30 +317,30 @@ export function buildHeuristicStoryboard(params: {
         actNumber: 1,
         label: "Hook",
         durationSec: d1,
-        visualPrompt: `Crisp tabletop macro reveal of ${params.product.title} resting on brushed warm limestone under soft studio key light, subtle rim reflections sweeping across its silhouette.`,
-        audioScript: `Meet ${params.product.title}. Precision built for every hour of your day.`,
+        visualPrompt: `Tabletop macro reveal of ${params.product.title} on brushed limestone under soft studio key light, subtle rim reflections across its silhouette.`,
+        audioScript: `Meet ${shortTitle} by ${params.product.brand}.`,
         cameraDirection: "Slow 12-degree slider arc into hero macro",
-        onScreenText: `${params.product.title}`,
+        onScreenText: shortTitle,
       },
       {
         id: "act-2",
         actNumber: 2,
         label: "Proof",
         durationSec: d2,
-        visualPrompt: `Tight tactile detail sequence showcasing core engineering: ${point1}. Smooth cut to real-world hands demonstrating effortless interaction and ${point2}.`,
-        audioScript: `${point1}. Plus, ${point2.charAt(0).toLowerCase()}${point2.slice(1)}.`,
+        visualPrompt: `Tight tactile product sequence highlighting ${point1Full}, cutting smoothly to hands demonstrating ${point2Full}.`,
+        audioScript: `${shortPoint1}, paired with ${lowerFirstIfSafe(shortPoint2)}.`,
         cameraDirection: "Controlled macro dolly-in with shallow depth of field",
-        onScreenText: point1.slice(0, 48),
+        onScreenText: compactPhrase(point1Full, 7),
       },
       {
         id: "act-3",
         actNumber: 3,
         label: "CTA",
         durationSec: d3,
-        visualPrompt: `Centered minimalist hero packshot of ${params.product.title} with clean soft shadows and uncluttered negative space for pricing and brand mark.`,
-        audioScript: `Upgrade with ${params.product.brand}${priceTag}. Link below.`,
+        visualPrompt: `Centered minimalist hero packshot of ${params.product.title} with clean shadows and negative space for brand mark.`,
+        audioScript: `Explore ${params.product.brand}${priceTag}.`,
         cameraDirection: "Locked studio hero lock-off with subtle light bloom",
-        onScreenText: `${params.product.brand}${priceTag} · Shop Now`,
+        onScreenText: `${params.product.brand}${overlayPrice}`,
       },
     ];
   } else if (params.style === "contrast") {
@@ -334,91 +350,87 @@ export function buildHeuristicStoryboard(params: {
         actNumber: 1,
         label: "Hook",
         durationSec: d1,
-        visualPrompt: `Relatable high-friction moment in a busy workspace or commute: cluttered gear and frustrating compromises, cool desaturated tone before a whip-pan transition.`,
-        audioScript: `Still putting up with bulky, overpriced gear that lets you down mid-day?`,
+        visualPrompt: `Busy desk or commute friction moment in cool desaturated light before a snappy whip-pan reveal.`,
+        audioScript: `Tired of cluttered, bulky everyday gear?`,
         cameraDirection: "Handheld quick zoom into crisp whip-pan cut",
-        onScreenText: `Stop settling for clunky gear`,
+        onScreenText: `Skip the bulky gear`,
       },
       {
         id: "act-2",
         actNumber: 2,
         label: "Proof",
         durationSec: d2,
-        visualPrompt: `Bright, crisp daylight reveal as ${params.product.title} snaps cleanly into frame. Clear visual demonstration of ${point1} and ${point2}.`,
-        audioScript: `Switch to ${params.product.title}. ${point1}, without the usual tradeoff.`,
+        visualPrompt: `Bright daylight cut as ${params.product.title} snaps cleanly into frame, demonstrating ${point1Full} and ${point2Full}.`,
+        audioScript: `${shortTitle} brings ${lowerFirstIfSafe(shortPoint1)} and ${lowerFirstIfSafe(shortPoint2)}.`,
         cameraDirection: "Snappy match-cut reveal tracking hands in motion",
-        onScreenText: point1.slice(0, 48),
+        onScreenText: compactPhrase(point1Full, 7),
       },
       {
         id: "act-3",
         actNumber: 3,
         label: "CTA",
         durationSec: d3,
-        visualPrompt: `Clean hero frame of ${params.product.title} ready on desk or in hand, warm natural light and confident brand finish.`,
-        audioScript: `Try ${params.product.title} today${priceTag}.`,
+        visualPrompt: `Clean hero frame of ${params.product.title} in warm natural light with uncluttered composition.`,
+        audioScript: `Shop ${params.product.brand}${priceTag}.`,
         cameraDirection: "Gentle push-in to clean end frame",
-        onScreenText: `Switch to ${params.product.brand}${priceTag}`,
+        onScreenText: `${params.product.brand}${overlayPrice}`,
       },
     ];
   } else {
-    // ugc
     acts = [
       {
         id: "act-1",
         actNumber: 1,
         label: "Hook",
         durationSec: d1,
-        visualPrompt: `Natural window-lit creator desk setup: person holds ${params.product.title} up toward camera with genuine excitement, crisp smartphone aesthetic and clean background.`,
-        audioScript: `Okay, I actually replaced my old setup with ${params.product.title} — here is why.`,
-        cameraDirection: "Eye-level handheld creator framing with subtle lean-in",
-        onScreenText: `Why I switched to ${params.product.brand}`,
+        visualPrompt: `Window-lit desk setup: presenter holds ${params.product.title} up toward camera with clean natural smartphone framing.`,
+        audioScript: `Quick look at ${shortTitle} from ${params.product.brand}.`,
+        cameraDirection: "Eye-level handheld framing with subtle lean-in",
+        onScreenText: `${params.product.brand} · ${shortTitle}`,
       },
       {
         id: "act-2",
         actNumber: 2,
         label: "Proof",
         durationSec: d2,
-        visualPrompt: `Over-the-shoulder and close-up POV showing ${params.product.title} in real action: ${point1}. Quick B-roll beat highlighting ${point2}.`,
-        audioScript: `First, ${point1.charAt(0).toLowerCase()}${point1.slice(1)}. And honestly, ${point2.charAt(0).toLowerCase()}${point2.slice(1)}.`,
+        visualPrompt: `Over-the-shoulder and close-up POV showing ${params.product.title} in action: ${point1Full}. Quick beat highlighting ${point2Full}.`,
+        audioScript: `${shortPoint1}, plus ${lowerFirstIfSafe(shortPoint2)}.`,
         cameraDirection: "Dynamic POV cut to crisp close-up product demo",
-        onScreenText: point1.slice(0, 48),
+        onScreenText: compactPhrase(point1Full, 7),
       },
       {
         id: "act-3",
         actNumber: 3,
         label: "CTA",
         durationSec: d3,
-        visualPrompt: `Creator sets ${params.product.title} cleanly in foreground focus, smiling naturally as light catches the product finish.`,
-        audioScript: `If you want an easy daily upgrade${priceTag}, check out ${params.product.brand}.`,
-        cameraDirection: "Rack focus from creator to hero product in foreground",
-        onScreenText: `${params.product.title}${priceTag}`,
+        visualPrompt: `Presenter sets ${params.product.title} in crisp foreground focus as soft daylight catches the finish.`,
+        audioScript: `See details${priceTag} below.`,
+        cameraDirection: "Rack focus to hero product in foreground",
+        onScreenText: `${shortTitle}${overlayPrice}`,
       },
     ];
   }
 
-  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
-    productTitle: params.product.title,
-    brand: params.product.brand,
-    style: params.style,
-    aspectRatio: params.aspectRatio,
+  return rebuildStoryboard(
+    {
+      productUrl: params.product.url,
+      productTitle: params.product.title,
+      brand: params.product.brand,
+      style: params.style,
+      aspectRatio: params.aspectRatio,
+      model: params.model,
+      resolution,
+      totalDurationSec,
+      generateAudio: true,
+      acts,
+      combinedVideoPrompt: "",
+      audioDirection: "",
+      scriptModel: params.scriptModel ?? "deepseek-v4.1-flash",
+      sourceMode: params.sourceMode,
+    },
     acts,
-  });
-
-  return {
-    productUrl: params.product.url,
-    productTitle: params.product.title,
-    style: params.style,
-    aspectRatio: params.aspectRatio,
-    model: params.model,
-    resolution,
-    totalDurationSec,
-    generateAudio: true,
-    acts,
-    combinedVideoPrompt,
-    audioDirection,
-    scriptModel: params.scriptModel ?? "deepseek-v4.1-flash",
-    sourceMode: params.sourceMode,
-  };
+    params.product.brand,
+  );
 }
 
 export function buildStoryboardLlmMessages(params: {
@@ -430,6 +442,7 @@ export function buildStoryboardLlmMessages(params: {
 }): Array<{ role: "system" | "user"; content: string }> {
   const styleOption = getAdStyleOption(params.style);
   const [d1, d2, d3] = splitActDurations(params.totalDurationSec, params.model);
+  const totalWordsBudget = Math.round((d1 + d2 + d3) * 2.4);
 
   return [
     {
@@ -438,7 +451,7 @@ export function buildStoryboardLlmMessages(params: {
         "You are a senior performance creative director writing 3-act direct-response video ad storyboards for native-audio AI video models.",
         "Return STRICT valid JSON only (no markdown fences, no commentary) with this exact shape:",
         '{"acts":[{"actNumber":1,"label":"Hook","durationSec":3,"visualPrompt":"...","audioScript":"...","cameraDirection":"...","onScreenText":"..."},{"actNumber":2,"label":"Proof","durationSec":4,"visualPrompt":"...","audioScript":"...","cameraDirection":"...","onScreenText":"..."},{"actNumber":3,"label":"CTA","durationSec":2,"visualPrompt":"...","audioScript":"...","cameraDirection":"...","onScreenText":"..."}]}',
-        "Rules: Keep spoken audioScript concise so it fits naturally inside each act's seconds. Keep visualPrompt concrete, physical, and filmable without text artifacts. Never invent claims outside the provided product brief.",
+        `Rules: Keep total spoken words across all 3 acts around ${totalWordsBudget} words (~2.2-2.5 words/sec) so dialogue sounds natural. Never fabricate personal testimonials or claims outside the product brief.`,
       ].join("\n"),
     },
     {
@@ -520,10 +533,10 @@ export function parseLlmStoryboardResponse(params: {
     const base = fallback.acts[index];
     const duration =
       typeof candidate?.durationSec === "number" &&
-      Number.isFinite(candidate.durationSec) &&
+      Number.isSafeInteger(candidate.durationSec) &&
       candidate.durationSec >= 2 &&
       candidate.durationSec <= 10
-        ? Math.round(candidate.durationSec)
+        ? candidate.durationSec
         : base.durationSec;
 
     return {
@@ -551,22 +564,6 @@ export function parseLlmStoryboardResponse(params: {
     };
   });
 
-  // Enforce the exact model duration bounds so parsed acts, pricing, and video payload never diverge
-  const { acts, totalDurationSec } = normalizeActsToModelDuration(rawActs, params.model);
-  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
-    productTitle: params.product.title,
-    brand: params.product.brand,
-    style: params.style,
-    aspectRatio: params.aspectRatio,
-    acts,
-  });
-
-  return {
-    ...fallback,
-    totalDurationSec,
-    acts,
-    combinedVideoPrompt,
-    audioDirection,
-    sourceMode: "live",
-  };
+  const { acts } = normalizeActsToModelDuration(rawActs, params.model);
+  return rebuildStoryboard({ ...fallback, sourceMode: "live" }, acts, params.product.brand);
 }

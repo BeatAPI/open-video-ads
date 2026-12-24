@@ -41,10 +41,11 @@ interface StudioShellProps {
 }
 
 function isAbortError(err: unknown): boolean {
-  return (
-    err instanceof Error &&
-    (err.name === "AbortError" || /aborted/i.test(err.message))
-  );
+  return err instanceof Error && (err.name === "AbortError" || /aborted/i.test(err.message));
+}
+
+function nextRenderIdempotencyKey(revision: number): string {
+  return `ova_r${revision}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export function StudioShell({
@@ -53,12 +54,9 @@ export function StudioShell({
 }: StudioShellProps) {
   const [mode, setMode] = useState<AppMode>(initialMode);
   const [step, setStep] = useState<1 | 2 | 3>(1);
-  const [maxReachedStep, setMaxReachedStep] = useState<1 | 2 | 3>(1);
 
-  // Access Token state (for public Live Mode deployments guarded by OPEN_VIDEO_ADS_ACCESS_TOKEN)
-  const [accessTokenRequired, setAccessTokenRequired] = useState(
-    initialAccessTokenRequired,
-  );
+  // Access Token state (for Live Mode deployments guarded by OPEN_VIDEO_ADS_ACCESS_TOKEN)
+  const [accessTokenRequired, setAccessTokenRequired] = useState(initialAccessTokenRequired);
   const [accessToken, setAccessToken] = useState("");
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [tokenDraft, setTokenDraft] = useState("");
@@ -78,15 +76,13 @@ export function StudioShell({
   const [durationSec, setDurationSec] = useState<number>(9);
   const [storyboard, setStoryboard] = useState<Storyboard | null>(null);
   const [quoteBinding, setQuoteBinding] = useState<QuoteBinding | null>(null);
-  const [pricingStatus, setPricingStatus] = useState<
-    "idle" | "loading" | "ready" | "error"
-  >("idle");
+  const [pricingStatus, setPricingStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [pricingError, setPricingError] = useState<string | null>(null);
   const [generatingScript, setGeneratingScript] = useState(false);
   const [storyboardError, setStoryboardError] = useState<string | null>(null);
 
-  // Shared production workflow controller: monotonic revisions, AbortController cancellation, and generatingScript lifecycle
-  const workflowControllerRef = useRef(createWorkflowSyncController());
+  // Shared workflow controller: monotonic revisions, AbortController cancellation, generatingScript lifecycle
+  const controllerRef = useRef(createWorkflowSyncController());
   const [workflowRevision, setWorkflowRevision] = useState<number>(0);
 
   // Step 3 state + resilient polling state
@@ -97,29 +93,27 @@ export function StudioShell({
   const [pollWarning, setPollWarning] = useState<string | null>(null);
   const [pollExhausted, setPollExhausted] = useState(false);
 
-  // Idempotency token per workflow revision to guard against double-click / double charge
   const renderKeyRef = useRef<string>("");
 
-  const bumpForUserChange = useCallback((): {
-    revision: number;
-    signal: AbortSignal;
-  } => {
-    const next = workflowControllerRef.current.bumpForUserChange();
+  // Derive reachable step strictly from actual state (prevents jumping into an empty Step 3)
+  const maxReachedStep: 1 | 2 | 3 =
+    renderTask && product && storyboard ? 3 : product ? 2 : 1;
+
+  const isSample = Boolean(product?.sampleId);
+
+  const bumpForUserChange = useCallback(() => {
+    const next = controllerRef.current.bumpForUserChange();
     setWorkflowRevision(next.revision);
-    setGeneratingScript(workflowControllerRef.current.isGeneratingScript());
-    renderKeyRef.current = `ova_r${next.revision}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    setGeneratingScript(controllerRef.current.isGeneratingScript());
+    renderKeyRef.current = nextRenderIdempotencyKey(next.revision);
     return next;
   }, []);
 
-  // Abort any in-flight storyboard/pricing requests on unmount
   useEffect(() => {
-    const controller = workflowControllerRef.current;
-    return () => {
-      controller.abortAll();
-    };
+    const ctrl = controllerRef.current;
+    return () => ctrl.abortAll();
   }, []);
 
-  // Hydrate saved session token on mount
   useEffect(() => {
     try {
       const saved = window.sessionStorage.getItem(ACCESS_TOKEN_STORAGE_KEY) ?? "";
@@ -130,16 +124,14 @@ export function StudioShell({
         setTokenModalOpen(true);
       }
     } catch {
-      // sessionStorage may be unavailable in restricted browsers
+      // sessionStorage unavailable
     }
   }, [initialAccessTokenRequired]);
 
   const apiFetch = useCallback(
     async (input: string, init?: RequestInit): Promise<Response> => {
       const headers = new Headers(init?.headers);
-      if (accessToken.trim()) {
-        headers.set("X-Access-Token", accessToken.trim());
-      }
+      if (accessToken.trim()) headers.set("X-Access-Token", accessToken.trim());
       const res = await fetch(input, { ...init, headers });
       if (res.status === 401) {
         setAccessTokenRequired(true);
@@ -153,124 +145,103 @@ export function StudioShell({
     [accessToken],
   );
 
-  const handleSaveAccessToken = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = tokenDraft.trim();
+  const saveAccessToken = (value: string) => {
+    const cleaned = value.trim();
     setAccessToken(cleaned);
+    setTokenDraft(cleaned);
     setTokenNotice(null);
     setTokenModalOpen(false);
     try {
-      if (cleaned) {
-        window.sessionStorage.setItem(ACCESS_TOKEN_STORAGE_KEY, cleaned);
-      } else {
-        window.sessionStorage.removeItem(ACCESS_TOKEN_STORAGE_KEY);
-      }
-    } catch {
-      // ignore storage errors
-    }
-  };
-
-  const handleClearAccessToken = () => {
-    setAccessToken("");
-    setTokenDraft("");
-    setTokenNotice(null);
-    try {
-      window.sessionStorage.removeItem(ACCESS_TOKEN_STORAGE_KEY);
+      if (cleaned) window.sessionStorage.setItem(ACCESS_TOKEN_STORAGE_KEY, cleaned);
+      else window.sessionStorage.removeItem(ACCESS_TOKEN_STORAGE_KEY);
     } catch {
       // ignore
     }
   };
 
-  const refreshPricing = useCallback(
-    async (params: {
-      revision: number;
-      signal: AbortSignal;
-      model: VideoModelId;
-      resolution: VideoResolution;
-      durationSec: number;
-      isSample: boolean;
-    }) => {
+  const requestPricing = useCallback(
+    async (
+      next: { model: VideoModelId; resolution: VideoResolution; durationSec: number; isSample: boolean },
+      rev?: { revision: number; signal: AbortSignal },
+    ) => {
+      const { revision, signal } = rev ?? bumpForUserChange();
       setPricingStatus("loading");
       setPricingError(null);
       setQuoteBinding(null);
       try {
         const qs = new URLSearchParams({
-          model: params.model,
-          resolution: params.resolution,
-          duration: String(params.durationSec),
-          sample: String(params.isSample),
+          model: next.model,
+          resolution: next.resolution,
+          duration: String(next.durationSec),
+          sample: String(next.isSample),
         });
-        const res = await apiFetch(`/api/pricing?${qs.toString()}`, {
-          signal: params.signal,
-        });
-        if (!workflowControllerRef.current.isCurrent(params.revision)) return;
+        const res = await apiFetch(`/api/pricing?${qs.toString()}`, { signal });
+        if (!controllerRef.current.isCurrent(revision)) return;
         if (!res.ok) {
           throw new Error(
             `Pricing refresh failed (HTTP ${res.status}). Retry pricing so the cost matches your current settings.`,
           );
         }
         const data = (await res.json()) as { estimate?: CostEstimate };
-        if (!workflowControllerRef.current.isCurrent(params.revision)) return;
-        if (!data.estimate) {
-          throw new Error("Pricing API returned an empty estimate.");
-        }
-        setQuoteBinding({
-          revision: params.revision,
-          model: params.model,
-          resolution: params.resolution,
-          durationSec: params.durationSec,
-          isSample: params.isSample,
-          estimate: data.estimate,
-        });
+        if (!controllerRef.current.isCurrent(revision)) return;
+        if (!data.estimate) throw new Error("Pricing API returned an empty estimate.");
+        setQuoteBinding({ revision, ...next, estimate: data.estimate });
         setPricingStatus("ready");
       } catch (err) {
-        if (isAbortError(err) || !workflowControllerRef.current.isCurrent(params.revision)) {
-          return;
-        }
+        if (isAbortError(err) || !controllerRef.current.isCurrent(revision)) return;
         setQuoteBinding(null);
         setPricingStatus("error");
         setPricingError(
-          err instanceof Error
-            ? err.message
-            : "Unable to refresh live pricing. Retry before submitting.",
+          err instanceof Error ? err.message : "Unable to refresh live pricing. Retry before submitting.",
         );
       }
     },
-    [apiFetch],
+    [apiFetch, bumpForUserChange],
   );
 
-  const generateStoryboard = useCallback(
-    async (params: {
-      product: ProductBrief;
-      style: AdStyleId;
-      aspectRatio: AspectRatio;
-      model: VideoModelId;
-      resolution: VideoResolution;
-      durationSec: number;
-    }) => {
-      const { revision, signal } = workflowControllerRef.current.beginScriptGeneration();
+  const requestStoryboard = useCallback(
+    async (
+      targetProduct: ProductBrief,
+      overrides?: Partial<{
+        style: AdStyleId;
+        aspectRatio: AspectRatio;
+        model: VideoModelId;
+        resolution: VideoResolution;
+        durationSec: number;
+      }>,
+    ) => {
+      const payload = {
+        product: targetProduct,
+        style: overrides?.style ?? style,
+        aspectRatio: overrides?.aspectRatio ?? aspectRatio,
+        model: overrides?.model ?? model,
+        resolution: overrides?.resolution ?? resolution,
+        durationSec: overrides?.durationSec ?? durationSec,
+      };
+      const { revision, signal } = controllerRef.current.beginScriptGeneration();
       setWorkflowRevision(revision);
       setGeneratingScript(true);
-      renderKeyRef.current = `ova_r${revision}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      renderKeyRef.current = nextRenderIdempotencyKey(revision);
       setStoryboardError(null);
       setPricingStatus("loading");
       setPricingError(null);
       setQuoteBinding(null);
+
       try {
         const res = await apiFetch("/api/storyboard", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(params),
+          body: JSON.stringify(payload),
           signal,
         });
-        if (!workflowControllerRef.current.isCurrent(revision)) return;
+        if (!controllerRef.current.isCurrent(revision)) return;
         const data = (await res.json()) as {
           storyboard?: Storyboard;
           estimate?: CostEstimate;
           mode?: AppMode;
           error?: string;
         };
-        if (!workflowControllerRef.current.isCurrent(revision)) return;
+        if (!controllerRef.current.isCurrent(revision)) return;
         if (!res.ok || !data.storyboard) {
           throw new Error(data.error || "Failed to generate storyboard.");
         }
@@ -284,36 +255,29 @@ export function StudioShell({
             model: data.storyboard.model,
             resolution: data.storyboard.resolution,
             durationSec: data.storyboard.totalDurationSec,
-            isSample: Boolean(params.product.sampleId),
+            isSample: Boolean(targetProduct.sampleId),
             estimate: data.estimate,
           });
           setPricingStatus("ready");
         } else {
-          setQuoteBinding(null);
           setPricingStatus("error");
           setPricingError("Pricing estimate missing from storyboard response.");
         }
         if (data.mode) setMode(data.mode);
       } catch (err) {
-        if (isAbortError(err) || !workflowControllerRef.current.isCurrent(revision)) {
-          return;
-        }
+        if (isAbortError(err) || !controllerRef.current.isCurrent(revision)) return;
         setQuoteBinding(null);
         setPricingStatus("error");
         setPricingError("Storyboard or pricing failed to load.");
-        setStoryboardError(
-          err instanceof Error ? err.message : "Failed to generate storyboard.",
-        );
+        setStoryboardError(err instanceof Error ? err.message : "Failed to generate storyboard.");
       } finally {
-        const stillGenerating =
-          workflowControllerRef.current.finishScriptGeneration(revision);
-        setGeneratingScript(stillGenerating);
+        setGeneratingScript(controllerRef.current.finishScriptGeneration(revision));
       }
     },
-    [apiFetch],
+    [apiFetch, style, aspectRatio, model, resolution, durationSec],
   );
 
-  // Step 1 handler
+  // Step 1: Extract product brief
   const handleExtract = async (targetUrl: string) => {
     bumpForUserChange();
     setExtracting(true);
@@ -338,7 +302,6 @@ export function StudioShell({
       setQuoteBinding(null);
       setPricingStatus("idle");
       setRenderTask(null);
-      setMaxReachedStep((prev) => (prev < 2 ? 2 : prev));
     } catch (err) {
       setExtractError(err instanceof Error ? err.message : "Extraction failed.");
     } finally {
@@ -349,59 +312,34 @@ export function StudioShell({
   const handleGoToStoryboard = async () => {
     if (!product) return;
     setStep(2);
-    setMaxReachedStep((prev) => (prev < 2 ? 2 : prev));
     if (!storyboard || storyboard.productUrl !== product.url) {
-      await generateStoryboard({
-        product,
-        style,
-        aspectRatio,
-        model,
-        resolution,
-        durationSec,
-      });
+      await requestStoryboard(product);
     } else {
-      const { revision, signal } = bumpForUserChange();
-      await refreshPricing({
-        revision,
-        signal,
+      await requestPricing({
         model,
         resolution,
         durationSec: storyboard.totalDurationSec,
-        isSample: Boolean(product.sampleId),
+        isSample,
       });
     }
   };
 
-  // Parameter change handlers in Step 2 — every user change bumps revision, aborts stale requests, and resets generatingScript
+  // Step 2: Synchronized parameter handlers
   const handleChangeStyle = (nextStyle: AdStyleId) => {
     setStyle(nextStyle);
-    if (product) {
-      void generateStoryboard({
-        product,
-        style: nextStyle,
-        aspectRatio,
-        model,
-        resolution,
-        durationSec,
-      });
-    }
+    if (product) void requestStoryboard(product, { style: nextStyle });
   };
 
   const handleChangeAspect = (nextAspect: AspectRatio) => {
     setAspectRatio(nextAspect);
-    if (storyboard) {
-      const { revision, signal } = bumpForUserChange();
-      const synced = syncStoryboardAspectRatio(storyboard, nextAspect, product?.brand);
-      setStoryboard(synced);
-      void refreshPricing({
-        revision,
-        signal,
-        model: synced.model,
-        resolution: synced.resolution,
-        durationSec: synced.totalDurationSec,
-        isSample: Boolean(product?.sampleId),
-      });
-    }
+    if (!storyboard) return;
+    const rev = bumpForUserChange();
+    const synced = syncStoryboardAspectRatio(storyboard, nextAspect, product?.brand);
+    setStoryboard(synced);
+    void requestPricing(
+      { model: synced.model, resolution: synced.resolution, durationSec: synced.totalDurationSec, isSample },
+      rev,
+    );
   };
 
   const handleChangeModel = (nextModel: VideoModelId) => {
@@ -409,115 +347,67 @@ export function StudioShell({
     const nextRes = opt.supportedResolutions.includes(resolution)
       ? resolution
       : opt.defaultResolution;
-    const { revision, signal } = bumpForUserChange();
+    const rev = bumpForUserChange();
     setModel(nextModel);
     setResolution(nextRes);
-
-    const effectiveDuration = storyboard?.totalDurationSec ?? durationSec;
-    if (storyboard) {
-      const updated = syncStoryboardDuration(
-        {
-          ...storyboard,
-          model: nextModel,
-          resolution: nextRes,
-        },
-        effectiveDuration,
-        product?.brand,
-      );
-      setDurationSec(updated.totalDurationSec);
-      setStoryboard(updated);
-      void refreshPricing({
-        revision,
-        signal,
-        model: nextModel,
-        resolution: nextRes,
-        durationSec: updated.totalDurationSec,
-        isSample: Boolean(product?.sampleId),
-      });
-      return;
+    const nextDuration = storyboard
+      ? syncStoryboardDuration({ ...storyboard, model: nextModel, resolution: nextRes }, storyboard.totalDurationSec, product?.brand)
+      : null;
+    const effectiveDuration = nextDuration?.totalDurationSec ?? durationSec;
+    if (nextDuration) {
+      setDurationSec(effectiveDuration);
+      setStoryboard(nextDuration);
     }
-    void refreshPricing({
-      revision,
-      signal,
-      model: nextModel,
-      resolution: nextRes,
-      durationSec: effectiveDuration,
-      isSample: Boolean(product?.sampleId),
-    });
+    void requestPricing({ model: nextModel, resolution: nextRes, durationSec: effectiveDuration, isSample }, rev);
   };
 
   const handleChangeResolution = (nextRes: VideoResolution) => {
-    const { revision, signal } = bumpForUserChange();
+    const rev = bumpForUserChange();
     setResolution(nextRes);
     const effectiveDuration = storyboard?.totalDurationSec ?? durationSec;
-    if (storyboard) {
-      setStoryboard({ ...storyboard, resolution: nextRes });
-    }
-    void refreshPricing({
-      revision,
-      signal,
-      model,
-      resolution: nextRes,
-      durationSec: effectiveDuration,
-      isSample: Boolean(product?.sampleId),
-    });
+    if (storyboard) setStoryboard({ ...storyboard, resolution: nextRes });
+    void requestPricing({ model, resolution: nextRes, durationSec: effectiveDuration, isSample }, rev);
   };
 
   const handleChangeDuration = (nextDuration: number) => {
-    const { revision, signal } = bumpForUserChange();
-    if (storyboard) {
-      const synced = syncStoryboardDuration(storyboard, nextDuration, product?.brand);
-      setDurationSec(synced.totalDurationSec);
-      setStoryboard(synced);
-      void refreshPricing({
-        revision,
-        signal,
-        model: synced.model,
-        resolution: synced.resolution,
-        durationSec: synced.totalDurationSec,
-        isSample: Boolean(product?.sampleId),
-      });
-      return;
-    }
-    setDurationSec(nextDuration);
-    void refreshPricing({
-      revision,
-      signal,
-      model,
-      resolution,
-      durationSec: nextDuration,
-      isSample: Boolean(product?.sampleId),
-    });
+    const rev = bumpForUserChange();
+    const synced = storyboard ? syncStoryboardDuration(storyboard, nextDuration, product?.brand) : null;
+    const effectiveDuration = synced?.totalDurationSec ?? nextDuration;
+    setDurationSec(effectiveDuration);
+    if (synced) setStoryboard(synced);
+    void requestPricing(
+      {
+        model: synced?.model ?? model,
+        resolution: synced?.resolution ?? resolution,
+        durationSec: effectiveDuration,
+        isSample,
+      },
+      rev,
+    );
   };
 
   const handleUpdateStoryboard = (next: Storyboard) => {
     const durationChanged = next.totalDurationSec !== durationSec;
-    const { revision, signal } = bumpForUserChange();
+    const rev = bumpForUserChange();
     setStoryboard(next);
     setDurationSec(next.totalDurationSec);
     if (durationChanged || !quoteBinding) {
-      void refreshPricing({
-        revision,
-        signal,
-        model: next.model,
-        resolution: next.resolution,
-        durationSec: next.totalDurationSec,
-        isSample: Boolean(product?.sampleId),
-      });
+      void requestPricing(
+        { model: next.model, resolution: next.resolution, durationSec: next.totalDurationSec, isSample },
+        rev,
+      );
     } else {
-      // Copy-only edits keep exact pricing parameters synced to the new revision
       setQuoteBinding({
         ...quoteBinding,
-        revision,
+        revision: rev.revision,
         model: next.model,
         resolution: next.resolution,
         durationSec: next.totalDurationSec,
-        isSample: Boolean(product?.sampleId),
+        isSample,
       });
     }
   };
 
-  const isSample = Boolean(product?.sampleId);
   const canSubmitRender = useMemo(
     () =>
       pricingStatus === "ready" &&
@@ -530,25 +420,14 @@ export function StudioShell({
         isSample,
         storyboard,
       }),
-    [
-      pricingStatus,
-      generatingScript,
-      quoteBinding,
-      workflowRevision,
-      model,
-      resolution,
-      durationSec,
-      isSample,
-      storyboard,
-    ],
+    [pricingStatus, generatingScript, quoteBinding, workflowRevision, model, resolution, durationSec, isSample, storyboard],
   );
 
-  // Step 3 submit handler with hard consistency lock between quote, revision, UI selection, and payload
+  // Step 3: Submit render with pre-submit hard consistency lock
   const handleSubmitRender = async () => {
     if (!storyboard || !product || submittingRender) return;
-
-    const currentRev = workflowControllerRef.current.currentRevision();
-    const currentSnapshot = {
+    const currentRev = controllerRef.current.currentRevision();
+    const snapshot = {
       revision: currentRev,
       model,
       resolution,
@@ -557,7 +436,7 @@ export function StudioShell({
       storyboard,
     };
 
-    if (!isQuoteConsistentWithSelection(quoteBinding, currentSnapshot)) {
+    if (!isQuoteConsistentWithSelection(quoteBinding, snapshot)) {
       setStoryboardError(
         "Quote is out of sync with your current model, resolution, or duration. Please refresh pricing before rendering.",
       );
@@ -567,22 +446,10 @@ export function StudioShell({
 
     setSubmittingRender(true);
     setStoryboardError(null);
+    if (!renderKeyRef.current) renderKeyRef.current = nextRenderIdempotencyKey(currentRev);
 
-    if (!renderKeyRef.current) {
-      renderKeyRef.current = `ova_r${currentRev}_${Date.now()}`;
-    }
-
-    // Hard-bind submission payload to verified current UI selection while preserving valid 3-act split (e.g. 2/2/5)
-    const lockedStoryboard: Storyboard = syncStoryboardAspectRatio(
-      syncStoryboardDuration(
-        {
-          ...storyboard,
-          model,
-          resolution,
-        },
-        durationSec,
-        product.brand,
-      ),
+    const lockedStoryboard = syncStoryboardAspectRatio(
+      syncStoryboardDuration({ ...storyboard, model, resolution }, durationSec, product.brand),
       aspectRatio,
       product.brand,
     );
@@ -618,11 +485,8 @@ export function StudioShell({
       setPollAttempt(1);
       if (data.mode) setMode(data.mode);
       setStep(3);
-      setMaxReachedStep(3);
     } catch (err) {
-      setStoryboardError(
-        err instanceof Error ? err.message : "Failed to submit render task.",
-      );
+      setStoryboardError(err instanceof Error ? err.message : "Failed to submit render task.");
     } finally {
       setSubmittingRender(false);
     }
@@ -632,6 +496,28 @@ export function StudioShell({
   useEffect(() => {
     if (!renderTask || pollExhausted) return;
     if (renderTask.status === "succeeded" || renderTask.status === "failed") return;
+
+    const handleTransientFailure = (reason: string) => {
+      const nextErrors = pollErrorCount + 1;
+      setPollErrorCount(nextErrors);
+      if (nextErrors >= MAX_TRANSIENT_POLL_ERRORS) {
+        setPollExhausted(true);
+        setPollWarning(
+          `Status check failed ${nextErrors} times in a row (${reason}). Your task may still be running — click Retry Polling without re-submitting.`,
+        );
+        return;
+      }
+      const nextSec = Math.round(
+        computePollBackoffMs({
+          baseSeconds: renderTask.pollAfterSeconds || 2,
+          consecutiveErrors: nextErrors,
+        }) / 1000,
+      );
+      setPollWarning(
+        `Transient polling error (${reason}, retry ${nextErrors}/${MAX_TRANSIENT_POLL_ERRORS}) — retrying automatically in ${nextSec}s...`,
+      );
+      setPollAttempt((n) => n + 1);
+    };
 
     const waitMs = computePollBackoffMs({
       baseSeconds: renderTask.pollAfterSeconds || 2,
@@ -655,35 +541,15 @@ export function StudioShell({
 
         if (!res.ok) {
           if (isRetryablePollStatus(res.status)) {
-            const nextErrors = pollErrorCount + 1;
-            if (nextErrors >= MAX_TRANSIENT_POLL_ERRORS) {
-              setPollErrorCount(nextErrors);
-              setPollExhausted(true);
-              setPollWarning(
-                `Status check failed ${nextErrors} times in a row (HTTP ${res.status}). Your render task may still be running on BeatAPI — click Retry Polling without re-submitting.`,
-              );
-              return;
-            }
-            const nextBackoffSec = Math.round(
-              computePollBackoffMs({
-                baseSeconds: renderTask.pollAfterSeconds || 2,
-                consecutiveErrors: nextErrors,
-              }) / 1000,
-            );
-            setPollErrorCount(nextErrors);
-            setPollWarning(
-              `Transient polling error (HTTP ${res.status}, retry ${nextErrors}/${MAX_TRANSIENT_POLL_ERRORS}) — retrying automatically in ${nextBackoffSec}s...`,
-            );
-            setPollAttempt((n) => n + 1);
+            handleTransientFailure(`HTTP ${res.status}`);
             return;
           }
-
           let errMsg = `Polling stopped with HTTP ${res.status}.`;
           try {
             const errJson = (await res.json()) as { error?: string };
             if (errJson.error) errMsg = errJson.error;
           } catch {
-            // Keep default message
+            // keep default
           }
           setPollExhausted(true);
           setPollWarning(errMsg);
@@ -692,7 +558,6 @@ export function StudioShell({
 
         const data = (await res.json()) as { task?: RenderTaskState };
         if (cancelled) return;
-
         if (data.task) {
           setPollErrorCount(0);
           setPollWarning(null);
@@ -705,21 +570,7 @@ export function StudioShell({
           setPollAttempt((n) => n + 1);
         }
       } catch {
-        if (cancelled) return;
-        const nextErrors = pollErrorCount + 1;
-        if (nextErrors >= MAX_TRANSIENT_POLL_ERRORS) {
-          setPollErrorCount(nextErrors);
-          setPollExhausted(true);
-          setPollWarning(
-            `Network polling timed out after ${nextErrors} retries. Click Retry Polling to check your task status safely without creating a duplicate render.`,
-          );
-          return;
-        }
-        setPollErrorCount(nextErrors);
-        setPollWarning(
-          `Network interruption while polling (retry ${nextErrors}/${MAX_TRANSIENT_POLL_ERRORS}) — retrying automatically...`,
-        );
-        setPollAttempt((n) => n + 1);
+        if (!cancelled) handleTransientFailure("network error");
       }
     }, waitMs);
 
@@ -729,16 +580,8 @@ export function StudioShell({
     };
   }, [renderTask, pollAttempt, pollErrorCount, pollExhausted, apiFetch]);
 
-  const handleRetryPolling = () => {
-    setPollErrorCount(0);
-    setPollExhausted(false);
-    setPollWarning("Resuming status check...");
-    setPollAttempt((n) => n + 1);
-  };
-
   return (
     <div className="min-h-screen bg-[#FAFAFA] text-[#111827]">
-      {/* Minimal Top Bar */}
       <header className="border-b border-[#E5E7EB] bg-white">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
           <div className="flex items-center gap-3">
@@ -820,7 +663,6 @@ export function StudioShell({
         </div>
       </header>
 
-      {/* Optional Access Token Dialog when Live Mode is protected by OPEN_VIDEO_ADS_ACCESS_TOKEN */}
       {tokenModalOpen && (
         <div
           role="dialog"
@@ -849,7 +691,13 @@ export function StudioShell({
               {tokenNotice ||
                 "This deployment protects Live Mode with OPEN_VIDEO_ADS_ACCESS_TOKEN. Your token is stored only in browser sessionStorage and sent as X-Access-Token."}
             </p>
-            <form onSubmit={handleSaveAccessToken} className="mt-4 space-y-3">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                saveAccessToken(tokenDraft);
+              }}
+              className="mt-4 space-y-3"
+            >
               <input
                 type="password"
                 value={tokenDraft}
@@ -862,7 +710,7 @@ export function StudioShell({
                 {accessToken ? (
                   <button
                     type="button"
-                    onClick={handleClearAccessToken}
+                    onClick={() => saveAccessToken("")}
                     className="rounded-xl border border-[#E5E7EB] px-3 py-2 text-xs font-medium text-[#6B7280] hover:bg-[#FAFAFA]"
                   >
                     Clear Token
@@ -891,9 +739,7 @@ export function StudioShell({
         </div>
       )}
 
-      {/* Main Workspace */}
       <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
-        {/* Compact Hero Bar */}
         <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
           <div>
             <div className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E7EB] bg-white px-3 py-1 text-xs font-medium text-[#4B5563]">
@@ -906,7 +752,6 @@ export function StudioShell({
           </div>
         </div>
 
-        {/* 3-Step Indicator */}
         <div className="mb-6">
           <StepIndicator
             currentStep={step}
@@ -921,7 +766,6 @@ export function StudioShell({
           />
         </div>
 
-        {/* Active Step Content */}
         {step === 1 && (
           <ProductStep
             mode={mode}
@@ -958,27 +802,15 @@ export function StudioShell({
             onChangeModel={handleChangeModel}
             onChangeResolution={handleChangeResolution}
             onChangeDuration={handleChangeDuration}
-            onRetryPricing={() => {
-              const { revision, signal } = bumpForUserChange();
-              void refreshPricing({
-                revision,
-                signal,
+            onRetryPricing={() =>
+              void requestPricing({
                 model,
                 resolution,
                 durationSec: storyboard?.totalDurationSec ?? durationSec,
-                isSample: Boolean(product.sampleId),
-              });
-            }}
-            onRegenerateStoryboard={() =>
-              void generateStoryboard({
-                product,
-                style,
-                aspectRatio,
-                model,
-                resolution,
-                durationSec,
+                isSample,
               })
             }
+            onRegenerateStoryboard={() => void requestStoryboard(product)}
             onUpdateStoryboard={handleUpdateStoryboard}
             onBack={() => setStep(1)}
             onSubmitRender={() => void handleSubmitRender()}
@@ -993,7 +825,12 @@ export function StudioShell({
             estimate={quoteBinding?.estimate ?? null}
             pollWarning={pollWarning}
             pollExhausted={pollExhausted}
-            onRetryPolling={handleRetryPolling}
+            onRetryPolling={() => {
+              setPollErrorCount(0);
+              setPollExhausted(false);
+              setPollWarning("Resuming status check...");
+              setPollAttempt((n) => n + 1);
+            }}
             onBackToStoryboard={() => setStep(2)}
             onStartOver={() => {
               bumpForUserChange();
@@ -1007,13 +844,11 @@ export function StudioShell({
               setPricingStatus("idle");
               setProduct(null);
               setUrlInput("");
-              setMaxReachedStep(1);
             }}
           />
         )}
       </main>
 
-      {/* Clean Footer */}
       <footer className="mt-12 border-t border-[#E5E7EB] bg-white">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-5 text-xs text-[#6B7280] sm:px-6">
           <div>
@@ -1029,29 +864,17 @@ export function StudioShell({
             — OpenRouter for Agents (Models · Web · Data).
           </div>
           <div className="flex flex-wrap items-center gap-4">
-            <a
-              href={BEATAPI_LINKS.docs}
-              target="_blank"
-              rel="noreferrer"
-              className="hover:text-[#111827]"
-            >
+            <a href={BEATAPI_LINKS.docs} target="_blank" rel="noreferrer" className="hover:text-[#111827]">
               Docs
             </a>
-            <a
-              href={BEATAPI_LINKS.museVideo2}
-              target="_blank"
-              rel="noreferrer"
-              className="hover:text-[#111827]"
-            >
+            <a href={BEATAPI_LINKS.museVideo2} target="_blank" rel="noreferrer" className="hover:text-[#111827]">
               Muse Video 2 API
             </a>
-            <a
-              href={BEATAPI_LINKS.seedance26}
-              target="_blank"
-              rel="noreferrer"
-              className="hover:text-[#111827]"
-            >
+            <a href={BEATAPI_LINKS.seedance26} target="_blank" rel="noreferrer" className="hover:text-[#111827]">
               Seedance 2.6 API
+            </a>
+            <a href={BEATAPI_LINKS.skillMd} target="_blank" rel="noreferrer" className="hover:text-[#111827]">
+              Agent SKILL.md
             </a>
           </div>
         </div>

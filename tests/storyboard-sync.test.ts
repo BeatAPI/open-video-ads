@@ -181,4 +181,28 @@ describe("Duration, aspect framing, pricing, and render payload synchronization"
     expect(body.duration).toBe(9);
     expect(String(body.prompt)).toContain("[4s-9s");
   });
+
+  it("keeps full brand name (Aether Audio) and natural 9s spoken word count without fabricated testimonials", () => {
+    const product = SAMPLE_PRODUCTS[0];
+    const sb = buildHeuristicStoryboard({
+      product,
+      style: "ugc",
+      aspectRatio: "9:16",
+      model: "muse-video-2",
+      totalDurationSec: 9,
+      sourceMode: "demo",
+    });
+
+    expect(sb.brand).toBe("Aether Audio");
+    expect(sb.combinedVideoPrompt).toContain("by Aether Audio");
+
+    const spokenText = sb.acts.map((a) => a.audioScript).join(" ");
+    const wordCount = spokenText.split(/\s+/).filter(Boolean).length;
+    expect(wordCount).toBeGreaterThanOrEqual(14);
+    expect(wordCount).toBeLessThanOrEqual(28);
+    expect(spokenText).not.toMatch(/I actually replaced/i);
+
+    const body = client.buildVideoTaskBody({ storyboard: sb });
+    expect(String(body.prompt)).toContain("by Aether Audio");
+  });
 });

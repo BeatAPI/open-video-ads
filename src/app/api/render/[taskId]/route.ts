@@ -1,12 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { enforceLiveApiGuard } from "@/lib/access-guard";
 import {
-  BeatApiClient,
-  BeatApiError,
-  getServerBeatApiConfig,
-  sanitizeErrorCode,
-  sanitizeSensitiveText,
-} from "@/lib/beatapi-client";
+  guardLiveRequest,
+  toSanitizedErrorResponse,
+} from "@/lib/api-route-helpers";
+import { BeatApiClient, getServerBeatApiConfig } from "@/lib/beatapi-client";
 import { getDemoRenderTask } from "@/lib/demo-engine";
 import type { AspectRatio, VideoModelId, VideoResolution } from "@/lib/types";
 
@@ -24,10 +21,7 @@ export async function GET(
   if (taskId.startsWith("demo_task_")) {
     const task = getDemoRenderTask(taskId);
     if (!task) {
-      return NextResponse.json(
-        { error: "Demo task not found or expired." },
-        { status: 404 },
-      );
+      return NextResponse.json({ error: "Demo task not found or expired." }, { status: 404 });
     }
     return NextResponse.json({ task, mode: "demo" });
   }
@@ -35,34 +29,17 @@ export async function GET(
   const config = getServerBeatApiConfig();
   if (!config) {
     return NextResponse.json(
-      {
-        error:
-          "BEATAPI_API_KEY is not configured on the server to poll live BeatAPI tasks.",
-      },
+      { error: "BEATAPI_API_KEY is not configured on the server to poll live BeatAPI tasks." },
       { status: 503 },
     );
   }
 
-  const guard = enforceLiveApiGuard({
-    headers: request.headers,
-    scope: "poll",
-  });
-  if (!guard.allowed) {
-    return NextResponse.json(
-      { error: guard.error, code: guard.code },
-      {
-        status: guard.status ?? 429,
-        headers: guard.retryAfterSeconds
-          ? { "Retry-After": String(guard.retryAfterSeconds) }
-          : undefined,
-      },
-    );
-  }
+  const blocked = guardLiveRequest(request, "poll");
+  if (blocked) return blocked;
 
   const sp = request.nextUrl.searchParams;
   try {
-    const client = new BeatApiClient(config);
-    const task = await client.getTaskStatus({
+    const task = await new BeatApiClient(config).getTaskStatus({
       taskId,
       model: (sp.get("model") as VideoModelId) || undefined,
       aspectRatio: (sp.get("aspect") as AspectRatio) || undefined,
@@ -72,19 +49,9 @@ export async function GET(
     });
     return NextResponse.json({ task, mode: "live" });
   } catch (err) {
-    if (err instanceof BeatApiError) {
-      return NextResponse.json(
-        {
-          error: sanitizeSensitiveText(err.message, config.apiKey),
-          code: sanitizeErrorCode(err.code, config.apiKey),
-          retryable: err.retryable,
-        },
-        { status: err.status >= 400 && err.status < 600 ? err.status : 502 },
-      );
-    }
-    return NextResponse.json(
-      { error: "Failed to poll BeatAPI render task." },
-      { status: 500 },
-    );
+    return toSanitizedErrorResponse(err, {
+      apiKey: config.apiKey,
+      fallbackMessage: "Failed to poll BeatAPI render task.",
+    });
   }
 }

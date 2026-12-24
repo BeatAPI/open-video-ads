@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { BeatApiClient, getServerBeatApiConfig } from "../src/lib/beatapi-client";
+import { pathToFileURL } from "node:url";
+import {
+  BeatApiClient,
+  createStoryboardAndEstimate,
+  getServerBeatApiConfig,
+} from "../src/lib/beatapi-client";
 import { findSampleByUrl } from "../src/lib/catalog";
 import {
   createDemoRenderTask,
   extractDemoProduct,
-  generateDemoStoryboard,
   getDemoRenderTask,
 } from "../src/lib/demo-engine";
-import { estimatePipelineCost, fetchBeatApiPricing } from "../src/lib/pricing";
 import {
   assertPublicHttpUrl,
   safeFetchWithRedirectGuard,
@@ -22,12 +25,10 @@ import type {
 } from "../src/lib/types";
 
 function loadLocalEnv(): void {
-  const candidates = [".env.local", ".env"];
-  for (const file of candidates) {
+  for (const file of [".env.local", ".env"]) {
     const fullPath = path.resolve(process.cwd(), file);
     if (!fs.existsSync(fullPath)) continue;
-    const raw = fs.readFileSync(fullPath, "utf8");
-    for (const line of raw.split(/\r?\n/)) {
+    for (const line of fs.readFileSync(fullPath, "utf8").split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
       const eq = trimmed.indexOf("=");
@@ -40,14 +41,12 @@ function loadLocalEnv(): void {
       ) {
         val = val.slice(1, -1);
       }
-      if (!(key in process.env) && val) {
-        process.env[key] = val;
-      }
+      if (!(key in process.env) && val) process.env[key] = val;
     }
   }
 }
 
-interface CliArgs {
+export interface CliArgs {
   url?: string;
   out: string;
   style: AdStyleId;
@@ -60,7 +59,24 @@ interface CliArgs {
   help: boolean;
 }
 
-function parseArgs(argv: string[]): CliArgs {
+const VALID_STYLES = new Set<AdStyleId>(["ugc", "studio", "contrast"]);
+const VALID_ASPECTS = new Set<AspectRatio>(["9:16", "16:9"]);
+const VALID_MODELS = new Set<VideoModelId>([
+  "muse-video-2",
+  "seedance-2.6-flash",
+  "seedance-2.6",
+]);
+const VALID_RESOLUTIONS = new Set<VideoResolution>(["720p", "1080p"]);
+
+function requireValue(argv: string[], index: number, flag: string): string {
+  const value = argv[index + 1];
+  if (!value || value.startsWith("-")) {
+    throw new Error(`Missing value for ${flag}. Run with --help to see usage.`);
+  }
+  return value;
+}
+
+export function parseCliArgs(argv: string[]): CliArgs {
   const args: CliArgs = {
     out: "./ad.mp4",
     style: "ugc",
@@ -74,50 +90,65 @@ function parseArgs(argv: string[]): CliArgs {
 
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
-    const next = argv[i + 1];
     switch (flag) {
       case "--url":
       case "-u":
-        args.url = next;
+        args.url = requireValue(argv, i, flag);
         i += 1;
         break;
       case "--out":
       case "-o":
-        args.out = next || "./ad.mp4";
+        args.out = requireValue(argv, i, flag);
         i += 1;
         break;
-      case "--style":
-        if (next === "ugc" || next === "studio" || next === "contrast") {
-          args.style = next;
+      case "--style": {
+        const val = requireValue(argv, i, flag);
+        if (!VALID_STYLES.has(val as AdStyleId)) {
+          throw new Error(`Invalid --style "${val}". Expected: ugc | studio | contrast.`);
         }
+        args.style = val as AdStyleId;
         i += 1;
         break;
-      case "--aspect":
-        if (next === "9:16" || next === "16:9") {
-          args.aspect = next;
+      }
+      case "--aspect": {
+        const val = requireValue(argv, i, flag);
+        if (!VALID_ASPECTS.has(val as AspectRatio)) {
+          throw new Error(`Invalid --aspect "${val}". Expected: 9:16 | 16:9.`);
         }
+        args.aspect = val as AspectRatio;
         i += 1;
         break;
-      case "--model":
-        if (
-          next === "muse-video-2" ||
-          next === "seedance-2.6-flash" ||
-          next === "seedance-2.6"
-        ) {
-          args.model = next;
+      }
+      case "--model": {
+        const val = requireValue(argv, i, flag);
+        if (!VALID_MODELS.has(val as VideoModelId)) {
+          throw new Error(
+            `Invalid --model "${val}". Expected: muse-video-2 | seedance-2.6-flash | seedance-2.6.`,
+          );
         }
+        args.model = val as VideoModelId;
         i += 1;
         break;
-      case "--resolution":
-        if (next === "720p" || next === "1080p") {
-          args.resolution = next;
+      }
+      case "--resolution": {
+        const val = requireValue(argv, i, flag);
+        if (!VALID_RESOLUTIONS.has(val as VideoResolution)) {
+          throw new Error(`Invalid --resolution "${val}". Expected: 720p | 1080p.`);
         }
+        args.resolution = val as VideoResolution;
         i += 1;
         break;
-      case "--duration":
-        args.duration = Number(next) || 9;
+      }
+      case "--duration": {
+        const val = requireValue(argv, i, flag);
+        const parsed = Number(val);
+        if (!Number.isSafeInteger(parsed) || parsed < 6 || parsed > 15) {
+          throw new Error(`Invalid --duration "${val}". Expected an integer between 6 and 15.`);
+        }
+        args.duration = parsed;
         i += 1;
         break;
+      }
       case "--demo":
         args.demo = true;
         break;
@@ -129,7 +160,7 @@ function parseArgs(argv: string[]): CliArgs {
         args.help = true;
         break;
       default:
-        break;
+        throw new Error(`Unknown argument "${flag}". Run with --help to see supported options.`);
     }
   }
   return args;
@@ -149,9 +180,9 @@ Options:
       --aspect <ratio>     9:16 | 16:9 (default: 9:16)
       --model <id>         muse-video-2 | seedance-2.6-flash | seedance-2.6 (default: muse-video-2)
       --resolution <res>   720p | 1080p (model dependent)
-      --duration <sec>     6-15 seconds (default: 9)
-      --dry-run            Stop after storyboard + live cost estimate (no video charge)
-      --demo               Force zero-key Demo Mode even if BEATAPI_API_KEY is set
+      --duration <sec>     Integer 6-15 seconds (default: 9)
+      --dry-run            Stop before Step 3 video render (note: still calls web/read + LLM if BEATAPI_API_KEY is set without --demo)
+      --demo               Force zero-key Demo Mode ($0.00; outputs JSON plan only)
   -h, --help               Show this help
 
 Docs: https://beatapi.io/docs
@@ -164,11 +195,15 @@ function sleep(ms: number): Promise<void> {
 
 async function main(): Promise<void> {
   loadLocalEnv();
-  const args = parseArgs(process.argv.slice(2));
+  const args = parseCliArgs(process.argv.slice(2));
 
-  if (args.help || !args.url) {
+  if (args.help) {
     printHelp();
-    process.exit(args.help ? 0 : 1);
+    return;
+  }
+  if (!args.url) {
+    printHelp();
+    throw new Error("Missing required --url option.");
   }
 
   const normalizedUrl = assertPublicHttpUrl(args.url);
@@ -178,7 +213,6 @@ async function main(): Promise<void> {
   console.log(`\nopen-video-ads (${mode.toUpperCase()} mode)`);
   console.log(`URL: ${normalizedUrl}`);
 
-  // Step 1: Extract product brief
   console.log("\n[1/3] Extracting product brief...");
   const sample = findSampleByUrl(normalizedUrl);
   const product = sample
@@ -190,40 +224,19 @@ async function main(): Promise<void> {
   console.log(`  Product:  ${product.title} (${product.price})`);
   console.log(`  Audience: ${product.targetAudience}`);
 
-  // Step 2: Generate 3-act storyboard + transparent cost estimate
-  console.log("\n[2/3] Generating 3-act storyboard & live cost estimate...");
-  const pricingTable = await fetchBeatApiPricing();
-  const storyboard = config
-    ? await new BeatApiClient(config).generateStoryboard({
-        product,
-        style: args.style,
-        aspectRatio: args.aspect,
-        model: args.model,
-        resolution: args.resolution,
-        totalDurationSec: args.duration,
-      })
-    : generateDemoStoryboard({
-        product,
-        style: args.style,
-        aspectRatio: args.aspect,
-        model: args.model,
-        resolution: args.resolution,
-        totalDurationSec: args.duration,
-      });
-
-  const estimate = estimatePipelineCost({
-    model: storyboard.model,
-    resolution: storyboard.resolution,
-    durationSec: storyboard.totalDurationSec,
-    scriptModel: storyboard.scriptModel,
-    pricingTable,
-    includeWebRead: !product.sampleId,
+  console.log("\n[2/3] Generating 3-act storyboard & cost estimate...");
+  const { storyboard, estimate } = await createStoryboardAndEstimate({
+    config,
+    product,
+    style: args.style,
+    aspectRatio: args.aspect,
+    model: args.model,
+    resolution: args.resolution,
+    durationSec: args.duration,
   });
 
   for (const act of storyboard.acts) {
-    console.log(
-      `  Act ${act.actNumber} (${act.label}, ${act.durationSec}s): "${act.audioScript}"`,
-    );
+    console.log(`  Act ${act.actNumber} (${act.label}, ${act.durationSec}s): "${act.audioScript}"`);
   }
   console.log(
     `\n  Estimated total: $${estimate.totalUsd.toFixed(4)} USD (${estimate.source} pricing · checked ${estimate.checkedAt})`,
@@ -249,7 +262,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Step 3: Render video
   console.log("\n[3/3] Submitting native-audio video render task...");
   if (!config) {
     let task = createDemoRenderTask({ storyboard, product });
@@ -260,7 +272,7 @@ async function main(): Promise<void> {
       console.log(`  Status: ${task.status} (${task.progressPct}%)`);
     }
     console.log(
-      "\nDemo Mode complete. Set BEATAPI_API_KEY in .env.local (https://beatapi.io/dashboard/apikeys) to render and download the real MP4.",
+      "\nDemo Mode complete (JSON plan written; no MP4 generated). Set BEATAPI_API_KEY in .env.local (https://beatapi.io/dashboard/apikeys) to render a real native-audio MP4.",
     );
     return;
   }
@@ -270,9 +282,7 @@ async function main(): Promise<void> {
     storyboard,
     referenceImageUrl: product.selectedImage,
   });
-  console.log(
-    `  BeatAPI task accepted: ${task.taskId} (idempotency: ${task.idempotencyKey})`,
-  );
+  console.log(`  BeatAPI task accepted: ${task.taskId} (idempotency: ${task.idempotencyKey})`);
 
   while (task.status !== "succeeded" && task.status !== "failed") {
     const waitSec = Math.max(3, task.pollAfterSeconds || 8);
@@ -293,12 +303,11 @@ async function main(): Promise<void> {
       `BeatAPI task failed (${task.errorCode ?? "unknown"}): ${task.errorMessage ?? "No details"}`,
     );
   }
-
   if (!task.videoUrl) {
     throw new Error("Task succeeded without an output video URL.");
   }
 
-  console.log(`  Downloading rendered MP4 from BeatAPI (SSRF + redirect guarded)...`);
+  console.log(`  Downloading rendered MP4 from BeatAPI (SSRF + pinned-IP redirect guarded)...`);
   const videoRes = await safeFetchWithRedirectGuard(task.videoUrl, {
     requireHttps: true,
     maxRedirects: 5,
@@ -317,7 +326,12 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(`\nError: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+const isEntrypoint =
+  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error(`\nError: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

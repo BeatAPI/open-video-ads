@@ -86,7 +86,9 @@ export function RenderStep({
         style: storyboard.style,
         model: storyboard.model,
         aspectRatio: storyboard.aspectRatio,
+        resolution: storyboard.resolution,
         durationSec: storyboard.totalDurationSec,
+        demo: task.mode === "demo",
         outPath: "./ad.mp4",
       }),
     [
@@ -94,7 +96,9 @@ export function RenderStep({
       storyboard.style,
       storyboard.model,
       storyboard.aspectRatio,
+      storyboard.resolution,
       storyboard.totalDurationSec,
+      task.mode,
     ],
   );
 
@@ -132,7 +136,7 @@ export function RenderStep({
                   : task.status === "succeeded"
                     ? task.mode === "live"
                       ? "Native-Audio Video Ad Ready"
-                      : "Interactive Demo Preview Ready"
+                      : "Silent Demo Preview Ready"
                     : "Render Failed"}
               </h2>
               {task.replayed && (
@@ -500,12 +504,14 @@ export function RenderStep({
               <dt className="text-[#6B7280]">Estimated / Charged</dt>
               <dd className="font-mono text-[#111827] tabular-nums">
                 {task.mode === "demo"
-                  ? `$0.00 (Demo · est. $${estimate?.totalUsd.toFixed(4) ?? "0.0920"} live)`
+                  ? estimate
+                    ? `$0.00 (Demo · est. $${estimate.totalUsd.toFixed(4)} live)`
+                    : "$0.00 (Demo · Quote unavailable)"
                   : task.actualChargedUsd !== null
                     ? `$${task.actualChargedUsd.toFixed(6)}`
                     : estimate
                       ? `~$${estimate.totalUsd.toFixed(4)} est.`
-                      : "Pending"}
+                      : "Quote unavailable"}
               </dd>
             </div>
           </dl>
@@ -536,7 +542,13 @@ export function RenderStep({
               )}
             </button>
           </div>
-          <pre className="mt-3 overflow-x-auto rounded-xl border border-[#E5E7EB] bg-[#FAFAFA] p-3 font-mono text-[11px] leading-relaxed text-[#111827]">
+          <p className="mt-1.5 text-[11px] text-[#6B7280]">
+            Re-runs this product URL from your terminal
+            {task.mode === "demo"
+              ? " with --demo so it writes a local JSON plan without spending credits."
+              : " and saves the rendered MP4 locally."}
+          </p>
+          <pre className="mt-2.5 overflow-x-auto rounded-xl border border-[#E5E7EB] bg-[#FAFAFA] p-3 font-mono text-[11px] leading-relaxed text-[#111827]">
             {cliCommand}
           </pre>
         </section>

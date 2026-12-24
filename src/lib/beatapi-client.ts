@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { getVideoModelOption } from "./catalog";
+import { estimatePipelineCost, fetchBeatApiPricing } from "./pricing";
 import { parseProductFromMarkdown } from "./product-parser";
 import {
   assertPublicResolvableUrl,
@@ -7,6 +8,7 @@ import {
   type DnsLookupFn,
 } from "./security";
 import {
+  buildHeuristicStoryboard,
   buildStoryboardLlmMessages,
   composeVideoPromptFromActs,
   normalizeActsToModelDuration,
@@ -15,6 +17,7 @@ import {
 import type {
   AdStyleId,
   AspectRatio,
+  CostEstimate,
   ProductBrief,
   RenderTaskState,
   RenderTaskStatus,
@@ -498,7 +501,10 @@ export class BeatApiClient {
     // Always recompose prompt & audio direction from current acts + aspectRatio so framing never goes stale
     const recomposed = composeVideoPromptFromActs({
       productTitle: params.storyboard.productTitle,
-      brand: params.storyboard.productTitle.split(" ")[0] || "Brand",
+      brand:
+        params.storyboard.brand?.trim() ||
+        params.storyboard.productTitle.split(" ")[0] ||
+        "Brand",
       style: params.storyboard.style,
       aspectRatio: params.storyboard.aspectRatio,
       acts: normalizedActs,
@@ -609,9 +615,6 @@ export class BeatApiClient {
       }
 
       if (!res.ok) {
-        if (res.status !== 409) {
-          liveRenderDedup.delete(idempotencyKey);
-        }
         throw await parseErrorResponse(res, this.config.apiKey);
       }
 
@@ -639,7 +642,11 @@ export class BeatApiClient {
     try {
       return await requestPromise;
     } catch (err) {
-      liveRenderDedup.delete(idempotencyKey);
+      // Only remove our own failed entry (never evict a newer entry or a 409 in-flight conflict)
+      const isConflict = err instanceof BeatApiError && err.status === 409;
+      if (!isConflict && liveRenderDedup.get(idempotencyKey)?.promise === requestPromise) {
+        liveRenderDedup.delete(idempotencyKey);
+      }
       throw err;
     }
   }
@@ -696,4 +703,47 @@ export class BeatApiClient {
       apiKey: this.config.apiKey,
     });
   }
+}
+
+/** Shared storyboard + live cost estimate runner used by both /api/storyboard and the CLI. */
+export async function createStoryboardAndEstimate(params: {
+  config: BeatApiConfig | null;
+  product: ProductBrief;
+  style: AdStyleId;
+  aspectRatio: AspectRatio;
+  model: VideoModelId;
+  resolution?: VideoResolution;
+  durationSec: number;
+}): Promise<{ storyboard: Storyboard; estimate: CostEstimate }> {
+  const pricingTable = await fetchBeatApiPricing();
+  const storyboard = params.config
+    ? await new BeatApiClient(params.config).generateStoryboard({
+        product: params.product,
+        style: params.style,
+        aspectRatio: params.aspectRatio,
+        model: params.model,
+        resolution: params.resolution,
+        totalDurationSec: params.durationSec,
+      })
+    : buildHeuristicStoryboard({
+        product: params.product,
+        style: params.style,
+        aspectRatio: params.aspectRatio,
+        model: params.model,
+        resolution: params.resolution,
+        totalDurationSec: params.durationSec,
+        sourceMode: "demo",
+        scriptModel: "deepseek-v4.1-flash",
+      });
+
+  const estimate = estimatePipelineCost({
+    model: storyboard.model,
+    resolution: storyboard.resolution,
+    durationSec: storyboard.totalDurationSec,
+    scriptModel: storyboard.scriptModel,
+    pricingTable,
+    includeWebRead: !params.product.sampleId,
+  });
+
+  return { storyboard, estimate };
 }

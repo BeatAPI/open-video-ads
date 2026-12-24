@@ -20,10 +20,26 @@ describe("POSIX shell command escaping", () => {
       style: "ugc",
       model: "muse-video-2",
       aspectRatio: "9:16",
+      resolution: "720p",
       durationSec: 6,
+      demo: true,
     });
     expect(cmd).toContain(`--url ${escaped}`);
+    expect(cmd).toContain("--resolution '720p'");
     expect(cmd).toContain("--duration 6");
+    expect(cmd).toContain("--demo");
     expect(cmd).not.toMatch(/--url\s+"/);
+
+    const liveCmd = buildCliCommand({
+      url: "https://store.example.com/item",
+      style: "studio",
+      model: "seedance-2.6",
+      aspectRatio: "16:9",
+      resolution: "1080p",
+      durationSec: 9,
+      demo: false,
+    });
+    expect(liveCmd).toContain("--resolution '1080p'");
+    expect(liveCmd).not.toContain("--demo");
   });
 });
