@@ -40,6 +40,7 @@ interface StoryboardStepProps {
   estimate: CostEstimate | null;
   pricingStatus: "idle" | "loading" | "ready" | "error";
   pricingError: string | null;
+  canSubmitRender: boolean;
   generatingScript: boolean;
   submittingRender: boolean;
   error: string | null;
@@ -67,6 +68,7 @@ export function StoryboardStep({
   estimate,
   pricingStatus,
   pricingError,
+  canSubmitRender,
   generatingScript,
   submittingRender,
   error,
@@ -525,7 +527,8 @@ export function StoryboardStep({
                 submittingRender ||
                 generatingScript ||
                 pricingStatus !== "ready" ||
-                !estimate
+                !estimate ||
+                !canSubmitRender
               }
               onClick={onSubmitRender}
               className="mt-4 inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#111827] px-4 text-sm font-medium text-white transition hover:bg-[#1F2937] disabled:cursor-not-allowed disabled:opacity-50"

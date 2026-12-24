@@ -14,6 +14,56 @@ import type {
   VideoResolution,
 } from "./types";
 
+export const REQUIRED_ACT_COUNT = 3;
+
+export function validateThreeActStoryboard(
+  storyboard: unknown,
+): { valid: boolean; error?: string } {
+  if (!storyboard || typeof storyboard !== "object") {
+    return { valid: false, error: "Missing valid storyboard object." };
+  }
+  const sb = storyboard as { acts?: unknown; scenes?: unknown };
+  if (Array.isArray(sb.scenes) && sb.scenes.length !== REQUIRED_ACT_COUNT) {
+    return {
+      valid: false,
+      error: `Storyboard must contain exactly ${REQUIRED_ACT_COUNT} scenes/acts (received ${sb.scenes.length}).`,
+    };
+  }
+  if (!Array.isArray(sb.acts) || sb.acts.length !== REQUIRED_ACT_COUNT) {
+    const count = Array.isArray(sb.acts) ? sb.acts.length : 0;
+    return {
+      valid: false,
+      error: `Storyboard must contain exactly ${REQUIRED_ACT_COUNT} acts (Hook, Proof, CTA); received ${count}.`,
+    };
+  }
+  for (let i = 0; i < sb.acts.length; i += 1) {
+    const act = sb.acts[i] as Partial<StoryboardAct> | null;
+    if (
+      !act ||
+      typeof act.visualPrompt !== "string" ||
+      !act.visualPrompt.trim() ||
+      typeof act.audioScript !== "string" ||
+      !act.audioScript.trim()
+    ) {
+      return {
+        valid: false,
+        error: `Act ${i + 1} must include non-empty visualPrompt and audioScript.`,
+      };
+    }
+    if (
+      typeof act.durationSec !== "number" ||
+      !Number.isFinite(act.durationSec) ||
+      act.durationSec <= 0
+    ) {
+      return {
+        valid: false,
+        error: `Act ${i + 1} must include a positive numeric durationSec.`,
+      };
+    }
+  }
+  return { valid: true };
+}
+
 export function splitActDurations(
   totalDurationSec: number,
   modelId: VideoModelId = "muse-video-2",
@@ -22,7 +72,6 @@ export function splitActDurations(
   const act1 = Math.max(2, Math.round(clamped * 0.3));
   const act3 = Math.max(2, Math.round(clamped * 0.25));
   const act2 = Math.max(2, clamped - act1 - act3);
-  // Guarantee exact sum equals clamped even at lower bound (6s -> [2, 2, 2])
   const diff = act1 + act2 + act3 - clamped;
   if (diff !== 0) {
     return [act1, Math.max(2, act2 - diff), act3];
@@ -34,26 +83,33 @@ export function normalizeActsToModelDuration(
   acts: StoryboardAct[],
   modelId: VideoModelId,
 ): { acts: StoryboardAct[]; totalDurationSec: number } {
+  if (!Array.isArray(acts) || acts.length !== REQUIRED_ACT_COUNT) {
+    const count = Array.isArray(acts) ? acts.length : 0;
+    throw new Error(
+      `Storyboard must contain exactly ${REQUIRED_ACT_COUNT} acts (received ${count}).`,
+    );
+  }
   const rawSum = acts.reduce(
     (sum, a) => sum + (Number.isFinite(a.durationSec) ? Math.max(1, Math.round(a.durationSec)) : 0),
     0,
   );
   const target = normalizeDurationForModel(modelId, rawSum);
-  if (rawSum === target && acts.every((a) => a.durationSec >= 2)) {
+  if (rawSum === target && acts.every((a) => Math.round(a.durationSec) >= 2)) {
+    const roundedActs = acts.map((a) => ({ ...a, durationSec: Math.round(a.durationSec) }));
     return {
-      acts: acts.map((a) => ({ ...a, durationSec: Math.round(a.durationSec) })),
+      acts: roundedActs,
       totalDurationSec: target,
     };
   }
   const [d1, d2, d3] = splitActDurations(target, modelId);
-  const split = [d1, d2, d3];
-  const normalizedActs = acts.map((act, idx) => ({
-    ...act,
-    durationSec: split[idx] ?? 2,
+  const split: [number, number, number] = [d1, d2, d3];
+  const normalizedActs = [0, 1, 2].map((idx) => ({
+    ...acts[idx],
+    durationSec: split[idx],
   }));
   return {
     acts: normalizedActs,
-    totalDurationSec: normalizedActs.reduce((sum, a) => sum + a.durationSec, 0),
+    totalDurationSec: target,
   };
 }
 

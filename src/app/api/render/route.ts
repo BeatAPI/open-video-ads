@@ -11,6 +11,7 @@ import {
   createDemoRenderTask,
   DemoIdempotencyConflictError,
 } from "@/lib/demo-engine";
+import { validateThreeActStoryboard } from "@/lib/storyboard";
 import type { ProductBrief, Storyboard } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -32,13 +33,13 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  if (
-    !body.storyboard ||
-    !Array.isArray(body.storyboard.acts) ||
-    body.storyboard.acts.length === 0
-  ) {
+  const storyboardCheck = validateThreeActStoryboard(body.storyboard);
+  if (!storyboardCheck.valid || !body.storyboard) {
     return NextResponse.json(
-      { error: "Missing valid storyboard with acts." },
+      {
+        error: storyboardCheck.error ?? "Storyboard must contain exactly 3 acts.",
+        code: "invalid_storyboard_acts",
+      },
       { status: 400 },
     );
   }
