@@ -7,7 +7,7 @@ import {
   createStoryboardAndEstimate,
   getServerBeatApiConfig,
 } from "../src/lib/beatapi-client";
-import { findSampleByUrl } from "../src/lib/catalog";
+import { findSampleByUrl, getVideoModelOption } from "../src/lib/catalog";
 import {
   createDemoRenderTask,
   extractDemoProduct,
@@ -163,6 +163,16 @@ export function parseCliArgs(argv: string[]): CliArgs {
         throw new Error(`Unknown argument "${flag}". Run with --help to see supported options.`);
     }
   }
+
+  if (args.resolution) {
+    const modelOpt = getVideoModelOption(args.model);
+    if (!modelOpt.supportedResolutions.includes(args.resolution)) {
+      throw new Error(
+        `Invalid --resolution "${args.resolution}" for model "${args.model}". Supported resolutions: ${modelOpt.supportedResolutions.join(", ")}.`,
+      );
+    }
+  }
+
   return args;
 }
 

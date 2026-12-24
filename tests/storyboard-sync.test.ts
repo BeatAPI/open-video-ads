@@ -205,4 +205,49 @@ describe("Duration, aspect framing, pricing, and render payload synchronization"
     const body = client.buildVideoTaskBody({ storyboard: sb });
     expect(String(body.prompt)).toContain("by Aether Audio");
   });
+
+  it("never speaks template placeholders or dangling comparative fragments and marks LLM parse fallback honestly", () => {
+    // 1. Placeholder selling points must never leak into spoken audioScript
+    const placeholderProduct = {
+      ...SAMPLE_PRODUCTS[0],
+      sellingPoints: [
+        "Template placeholder: add Aether's primary verified feature",
+        "Template placeholder: add Aether Audio's standout proof point",
+      ],
+    };
+    const sbPlaceholder = buildHeuristicStoryboard({
+      product: placeholderProduct,
+      style: "ugc",
+      aspectRatio: "9:16",
+      model: "muse-video-2",
+      totalDurationSec: 9,
+      sourceMode: "demo",
+    });
+    const placeholderVoice = sbPlaceholder.acts.map((a) => a.audioScript).join(" ");
+    expect(placeholderVoice).not.toMatch(/template placeholder|add .* primary/i);
+
+    // 2. Kuro Titanium Flask must not truncate to dangling "than comparable"
+    const sbKuro = buildHeuristicStoryboard({
+      product: SAMPLE_PRODUCTS[2],
+      style: "ugc",
+      aspectRatio: "9:16",
+      model: "muse-video-2",
+      totalDurationSec: 9,
+      sourceMode: "demo",
+    });
+    const kuroVoice = sbKuro.acts.map((a) => a.audioScript).join(" ");
+    expect(kuroVoice).not.toMatch(/than comparable/i);
+
+    // 3. Unparseable LLM fallback must NOT claim sourceMode "live"
+    const fallback = parseLlmStoryboardResponse({
+      rawText: "not valid json at all",
+      product: SAMPLE_PRODUCTS[0],
+      style: "ugc",
+      aspectRatio: "9:16",
+      model: "muse-video-2",
+      totalDurationSec: 9,
+      scriptModel: "deepseek-v4.1-flash",
+    });
+    expect(fallback.sourceMode).toBe("demo");
+  });
 });

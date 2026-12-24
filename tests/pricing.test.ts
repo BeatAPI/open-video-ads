@@ -128,4 +128,29 @@ describe("BeatAPI live pricing & cost estimator", () => {
       "fallback_snapshot",
     );
   });
+
+  it("marks estimate source as fallback when only LLM output price is missing from /v1/pricing", () => {
+    const missingOutputPriceTable = {
+      checkedAt: "2026-12-24",
+      source: "live" as const,
+      specsById: {
+        "muse-video-2-720p": { beatapiUsd: 0.08, spec: "8 sec · 720p" },
+        "deepseek-v4.1-flash-input": { beatapiUsd: 0.075, spec: "Input · per 1M tokens" },
+        // deepseek-v4.1-flash-output intentionally absent
+      },
+    };
+
+    const estimate = estimatePipelineCost({
+      model: "muse-video-2",
+      resolution: "720p",
+      durationSec: 9,
+      pricingTable: missingOutputPriceTable,
+      includeWebRead: false,
+    });
+
+    expect(estimate.source).toBe("fallback");
+    expect(estimate.breakdown.find((b) => b.step === "storyboard")?.source).toBe(
+      "fallback_snapshot",
+    );
+  });
 });

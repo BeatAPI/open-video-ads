@@ -39,7 +39,7 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json({
     estimate,
-    pricingSource: pricingTable.source,
-    checkedAt: pricingTable.checkedAt,
+    pricingSource: estimate.source,
+    checkedAt: estimate.checkedAt,
   });
 }

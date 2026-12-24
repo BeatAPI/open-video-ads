@@ -249,19 +249,27 @@ export function updateStoryboardAct(
   return rebuildStoryboard(storyboard, normalizedActs, brand);
 }
 
-const TRAILING_STOP_WORDS = new Set([
-  "a", "an", "the", "of", "in", "on", "to", "for", "with", "at", "by", "from", "out", "and", "or", "that", "as",
+const TRAILING_DANGLING_WORDS = new Set([
+  "a", "an", "the", "of", "in", "on", "to", "for", "with", "at", "by", "from", "out",
+  "and", "or", "that", "as", "than", "comparable", "your", "its", "their", "our", "any",
+  "all", "very", "more", "less", "most", "into", "over", "under", "through", "without",
+  "built", "designed", "tunes", "delivers", "leaves", "holds", "opens", "works", "keeps",
 ]);
+
+function isPlaceholderSellingPoint(text: string): boolean {
+  return /^template placeholder:/i.test(text.trim());
+}
 
 function compactPhrase(text: string, maxWords: number): string {
   const clean = text
-    .replace(/^Template placeholder:\s*/i, "")
-    .split(/\s+[—–]\s+|,\s+|\s+with\s+|\s+for\s+/i)[0]
+    .split(
+      /\s+[—–]\s+|,\s+|\s+(?:with|for|than|that|to|from|delivers|tunes|leaves)\s+/i,
+    )[0]
     .replace(/\s+/g, " ")
     .trim();
   const words = clean.split(" ").filter(Boolean);
   let slice = words.length <= maxWords ? words : words.slice(0, maxWords);
-  while (slice.length > 2 && TRAILING_STOP_WORDS.has(slice[slice.length - 1].toLowerCase())) {
+  while (slice.length > 2 && TRAILING_DANGLING_WORDS.has(slice[slice.length - 1].toLowerCase())) {
     slice = slice.slice(0, -1);
   }
   return slice.join(" ").replace(/[.,;:\-]+$/, "");
@@ -293,11 +301,14 @@ export function buildHeuristicStoryboard(params: {
   const totalDurationSec = d1 + d2 + d3;
 
   const shortTitle = compactPhrase(params.product.title, 4);
+  const verifiedPoints = params.product.sellingPoints.filter(
+    (p) => p.trim().length > 0 && !isPlaceholderSellingPoint(p),
+  );
   const point1Full =
-    params.product.sellingPoints[0] ?? `${params.product.title} key product highlight`;
+    verifiedPoints[0] ?? `${params.product.title} clean everyday build`;
   const point2Full =
-    params.product.sellingPoints[1] ?? `Designed by ${params.product.brand}`;
-  const shortPoint1 = compactPhrase(point1Full, 4);
+    verifiedPoints[1] ?? `compact design by ${params.product.brand}`;
+  const shortPoint1 = compactPhrase(point1Full, 5);
   const shortPoint2 = compactPhrase(point2Full, 4);
   const priceTag =
     params.product.price && params.product.price !== "See product page"
@@ -499,7 +510,7 @@ export function parseLlmStoryboardResponse(params: {
     model: params.model,
     resolution: params.resolution,
     totalDurationSec: params.totalDurationSec,
-    sourceMode: "live",
+    sourceMode: "demo",
     scriptModel: params.scriptModel,
   });
 

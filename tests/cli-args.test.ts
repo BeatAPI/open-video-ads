@@ -43,6 +43,9 @@ describe("CLI strict argument parsing", () => {
     expect(() => parseCliArgs(["--model"])).toThrow(/Missing value for --model/i);
     expect(() => parseCliArgs(["--style", "cinematic"])).toThrow(/Invalid --style/i);
     expect(() => parseCliArgs(["--resolution", "4K"])).toThrow(/Invalid --resolution/i);
+    expect(() =>
+      parseCliArgs(["--model", "muse-video-2", "--resolution", "1080p"]),
+    ).toThrow(/Supported resolutions: 720p/i);
     expect(() => parseCliArgs(["--duration", "2.5"])).toThrow(/Invalid --duration/i);
     expect(() => parseCliArgs(["--duration", "20"])).toThrow(/Invalid --duration/i);
   });

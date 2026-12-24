@@ -151,6 +151,72 @@ describe("BeatApiClient (mocked transport, idempotency conflict, & key redaction
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
+  it("does not poison cache on an upstream 409 so retrying the same key and payload succeeds", async () => {
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "idempotency_conflict",
+              message: "First request is still in flight; wait and retry with the same key.",
+              retryable: true,
+            },
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: {
+              id: "task_muse_retry_ok",
+              status: "queued",
+              model: "muse-video-2",
+              poll_after_seconds: 8,
+            },
+          }),
+          {
+            status: 201,
+            headers: {
+              "Content-Type": "application/json",
+              "Idempotent-Replayed": "true",
+            },
+          },
+        ),
+      );
+
+    const client = new BeatApiClient(config, mockFetch as unknown as typeof fetch, {
+      dnsLookup: publicLookup,
+    });
+    const sb = buildHeuristicStoryboard({
+      product: SAMPLE_PRODUCTS[0],
+      style: "ugc",
+      aspectRatio: "9:16",
+      model: "muse-video-2",
+      totalDurationSec: 9,
+      sourceMode: "live",
+    });
+
+    await expect(
+      client.createVideoTask({
+        storyboard: sb,
+        idempotencyKey: "upstream-409-retry-key",
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof BeatApiError && err.status === 409,
+    );
+
+    // Retrying same key + same payload MUST hit upstream again and succeed
+    const retried = await client.createVideoTask({
+      storyboard: sb,
+      idempotencyKey: "upstream-409-retry-key",
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(retried.taskId).toBe("task_muse_retry_ok");
+    expect(retried.replayed).toBe(true);
+  });
+
   it("polls /v1/tasks/:id and maps succeeded output.url and settled credits", async () => {
     const mockFetch = vi.fn().mockResolvedValue(
       new Response(

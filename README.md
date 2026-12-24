@@ -2,9 +2,9 @@
 
 # open-video-ads
 
-**Open-Source AI Video Ad Generator · URL to Video Ads · E-Commerce Video Ad Automation**
+**Open-Source AI Video Ad Generator — Turn Any Product URL into Native-Audio Short Video Ads**
 
-Turn 1 product URL into a 3-act storyboard and native-audio short video ad with 1 `BEATAPI_API_KEY`.
+Automate e-commerce video ads from product URL to 3-act storyboard and native-audio MP4 with 1 `BEATAPI_API_KEY`.
 
 [![MIT License](https://img.shields.io/badge/license-MIT-111827.svg)](./LICENSE)
 [![Next.js 15](https://img.shields.io/badge/Next.js-15_App_Router-111827.svg)](https://nextjs.org)
@@ -23,7 +23,7 @@ cd open-video-ads && npm install && npm run dev
 
 Open [http://localhost:3000](http://localhost:3000).
 
-- **Zero-Key Demo Mode (default)**: Runs out of the box with no API key. Use the 3 built-in sample products (or any public URL, which infers a draft title from the URL and falls back to a local sample visual) to edit the 3-act storyboard, inspect live pricing from `https://api.beatapi.io/v1/pricing`, and watch a **silent interactive storyboard preview** + exported JSON plan.
+- **Zero-Key Demo Mode (default)**: Runs out of the box with no API key. Use the 3 built-in sample products (or any public URL, which infers a draft title from the URL and falls back to a local sample visual) to edit the 3-act storyboard, inspect live pricing from `https://api.beatapi.io/v1/pricing`, and watch a **silent interactive preview** in the web studio (the CLI `--demo` command also writes a local JSON storyboard plan).
 - **Live Native-Audio Mode**: Add one server-side `BEATAPI_API_KEY` from [beatapi.io/dashboard/apikeys](https://beatapi.io/dashboard/apikeys) to extract live product pages, generate LLM storyboards, and render real MP4 ads with synchronized speech & sound:
 
 ```bash
@@ -63,7 +63,7 @@ flowchart LR
 Start with the zero-cost `--demo --dry-run` command first, then switch to live rendering when ready:
 
 ```bash
-# 1. Zero-cost local test (no API calls, writes storyboard JSON plan only)
+# 1. Zero paid API calls (optional public keyless /v1/pricing lookup with local snapshot fallback; writes storyboard JSON plan only)
 npm run cli -- \
   --url 'https://aether-audio.example.com/products/studio-pro-anc' \
   --demo --dry-run
@@ -79,9 +79,9 @@ npm run cli -- \
   --out ./ad.mp4
 ```
 
-> **Note on `--dry-run`**: `--dry-run` stops before Step 3 video rendering so no video credits are spent. If `BEATAPI_API_KEY` is configured and you omit `--demo`, Steps 1–2 still call BeatAPI `/v1/web/read` and `/v1/chat/completions` to build a live brief and script. Pass `--demo --dry-run` for a guaranteed `$0.00` offline run.
+> **Note on `--dry-run`**: `--dry-run` stops before Step 3 video rendering so no video credits are spent. If `BEATAPI_API_KEY` is configured and you omit `--demo`, Steps 1–2 still call BeatAPI `/v1/web/read` and `/v1/chat/completions` to build a live brief and script. Pass `--demo --dry-run` for zero paid API calls (it only performs an optional public keyless `/v1/pricing` lookup with a local snapshot fallback).
 
-Supported flags (unknown flags or missing/invalid values fail fast with a non-zero exit code):
+Supported flags (unknown flags, incompatible model/resolution pairs such as `muse-video-2` + `1080p`, or missing/invalid values fail fast with a non-zero exit code):
 - `--style`: `ugc` | `studio` | `contrast`
 - `--model`: `muse-video-2` | `seedance-2.6-flash` | `seedance-2.6`
 - `--aspect`: `9:16` | `16:9`

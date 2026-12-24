@@ -165,6 +165,8 @@ export function estimatePipelineCost(params: {
 
   // Storyboard LLM estimate: ~1,800 input tokens + ~900 output tokens
   const scriptModelId = params.scriptModel ?? "deepseek-v4.1-flash";
+  const hasLiveLlmInput = Boolean(params.pricingTable.specsById[`${scriptModelId}-input`]);
+  const hasLiveLlmOutput = Boolean(params.pricingTable.specsById[`${scriptModelId}-output`]);
   const inRow =
     params.pricingTable.specsById[`${scriptModelId}-input`] ??
     FALLBACK_PRICING_SNAPSHOT.specsById["deepseek-v4.1-flash-input"];
@@ -172,8 +174,7 @@ export function estimatePipelineCost(params: {
     params.pricingTable.specsById[`${scriptModelId}-output`] ??
     FALLBACK_PRICING_SNAPSHOT.specsById["deepseek-v4.1-flash-output"];
   const llmSource: CostLineItem["source"] =
-    params.pricingTable.source === "live" &&
-    Boolean(params.pricingTable.specsById[`${scriptModelId}-input`])
+    params.pricingTable.source === "live" && hasLiveLlmInput && hasLiveLlmOutput
       ? "live_pricing"
       : "fallback_snapshot";
   const llmEstimatedUsd = roundUsd(

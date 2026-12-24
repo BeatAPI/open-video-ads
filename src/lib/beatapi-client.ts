@@ -642,9 +642,9 @@ export class BeatApiClient {
     try {
       return await requestPromise;
     } catch (err) {
-      // Only remove our own failed entry (never evict a newer entry or a 409 in-flight conflict)
-      const isConflict = err instanceof BeatApiError && err.status === 409;
-      if (!isConflict && liveRenderDedup.get(idempotencyKey)?.promise === requestPromise) {
+      // Only remove this request's own failed entry (never evict a newer request's entry;
+      // local key-with-different-payload conflicts throw before reaching here).
+      if (liveRenderDedup.get(idempotencyKey)?.promise === requestPromise) {
         liveRenderDedup.delete(idempotencyKey);
       }
       throw err;
