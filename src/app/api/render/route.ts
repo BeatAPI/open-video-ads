@@ -4,6 +4,7 @@ import {
   BeatApiClient,
   BeatApiError,
   getServerBeatApiConfig,
+  sanitizeErrorCode,
   sanitizeSensitiveText,
 } from "@/lib/beatapi-client";
 import {
@@ -54,6 +55,7 @@ export async function POST(request: NextRequest) {
       const task = createDemoRenderTask({
         storyboard: body.storyboard,
         product: body.product,
+        referenceImageUrl: body.referenceImageUrl ?? body.product?.selectedImage ?? null,
         idempotencyKey,
       });
       return NextResponse.json({ task, mode: "demo" }, { status: 201 });
@@ -100,7 +102,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           error: sanitizeSensitiveText(err.message, config.apiKey),
-          code: err.code,
+          code: sanitizeErrorCode(err.code, config.apiKey),
           retryable: err.retryable,
         },
         { status: err.status >= 400 && err.status < 600 ? err.status : 502 },

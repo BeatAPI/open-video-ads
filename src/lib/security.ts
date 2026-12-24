@@ -1,4 +1,6 @@
 import { lookup as nodeDnsLookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 
 export interface UrlValidationResult {
@@ -11,6 +13,14 @@ export type DnsLookupFn = (
   hostname: string,
   options: { all: true },
 ) => Promise<Array<{ address: string; family: number }>>;
+
+export interface PinnedPublicUrl {
+  normalizedUrl: string;
+  hostname: string;
+  pinnedAddress: string;
+  pinnedFamily: 4 | 6;
+  addresses: Array<{ address: string; family: number }>;
+}
 
 const MAX_URL_LENGTH = 2048;
 
@@ -36,7 +46,6 @@ const BLOCKED_SUFFIXES = [
 ];
 
 function parseNumericIpv4(hostname: string): [number, number, number, number] | null {
-  // Block single-integer or hex/octal IPv4 obfuscations such as 2130706433 or 0x7f000001
   if (/^\d+$/.test(hostname) || /^0x[0-9a-f]+$/i.test(hostname)) {
     const value = Number(hostname);
     if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
@@ -88,13 +97,12 @@ export function isPrivateOrReservedIpv4([a, b, c]: [number, number, number, numb
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
   if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
   if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
-  if (a >= 224) return true; // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
+  if (a >= 224) return true; // multicast & reserved
   return false;
 }
 
 function expandIpv6ToGroups(ip: string): number[] | null {
   const cleaned = ip.toLowerCase().split("%")[0];
-  // Handle IPv4-mapped IPv6 e.g. ::ffff:127.0.0.1
   const lastColon = cleaned.lastIndexOf(":");
   let working = cleaned;
   if (lastColon !== -1 && cleaned.slice(lastColon + 1).includes(".")) {
@@ -130,16 +138,11 @@ function expandIpv6ToGroups(ip: string): number[] | null {
 
 export function isPrivateOrReservedIpv6(ip: string): boolean {
   const groups = expandIpv6ToGroups(ip);
-  if (!groups) return true; // fail closed on unparseable IPv6
+  if (!groups) return true;
 
-  const allZero = groups.every((g) => g === 0);
-  if (allZero) return true; // :: unspecified
+  if (groups.every((g) => g === 0)) return true; // :: unspecified
+  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return true; // ::1
 
-  const isLoopback =
-    groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
-  if (isLoopback) return true; // ::1 loopback
-
-  // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96)
   const isV4Mapped =
     groups[0] === 0 &&
     groups[1] === 0 &&
@@ -160,10 +163,10 @@ export function isPrivateOrReservedIpv6(ip: string): boolean {
   const first = groups[0];
   if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique Local
   if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 Link-Local
-  if ((first & 0xffc0) === 0xfec0) return true; // fec0::/10 Deprecated Site-Local
+  if ((first & 0xffc0) === 0xfec0) return true; // fec0::/10 Site-Local
   if ((first & 0xff00) === 0xff00) return true; // ff00::/8 Multicast
-  if (first === 0x2001 && groups[1] === 0x0db8) return true; // 2001:db8::/32 Documentation
-  if (first === 0x0064 && groups[1] === 0xff9b) return true; // 64:ff9b::/96 NAT64
+  if (first === 0x2001 && groups[1] === 0x0db8) return true; // Documentation
+  if (first === 0x0064 && groups[1] === 0xff9b) return true; // NAT64
 
   return false;
 }
@@ -236,7 +239,6 @@ export function validatePublicHttpUrl(
     return { valid: false, error: "Private network domain suffixes are blocked." };
   }
 
-  // Block raw IPv6 literals (covers ::1, fe80::, fc00::, ::ffff:127.0.0.1, etc.)
   if (isIpv6Literal(hostname)) {
     return {
       valid: false,
@@ -244,7 +246,6 @@ export function validatePublicHttpUrl(
     };
   }
 
-  // Check IPv4 and obfuscated numeric IPv4
   const ipv4 = parseNumericIpv4(hostname);
   if (ipv4) {
     if (isPrivateOrReservedIpv4(ipv4)) {
@@ -259,7 +260,6 @@ export function validatePublicHttpUrl(
     };
   }
 
-  // Must be a public multi-label domain name with valid TLD
   if (!hostname.includes(".")) {
     return {
       valid: false,
@@ -295,16 +295,16 @@ export function isSafeHttpsAssetUrl(rawUrl: string): boolean {
 }
 
 /**
- * Deep SSRF check: validates URL syntax/hostname AND resolves DNS A/AAAA records
- * to verify every resolved IP belongs to public routable space.
+ * Validates URL syntax/hostname, resolves DNS A/AAAA records, rejects any non-public IP,
+ * and returns a pinned public IP so callers can connect directly without DNS rebinding TOCTOU.
  */
-export async function assertPublicResolvableUrl(
+export async function resolvePublicUrlPinned(
   rawInput: string,
   options?: {
     requireHttps?: boolean;
     lookup?: DnsLookupFn;
   },
-): Promise<string> {
+): Promise<PinnedPublicUrl> {
   const normalizedUrl = assertPublicHttpUrl(rawInput, {
     requireHttps: options?.requireHttps,
   });
@@ -330,38 +330,170 @@ export async function assertPublicResolvableUrl(
     }
   }
 
-  return normalizedUrl;
+  const primary = records[0];
+  const family: 4 | 6 = primary.family === 6 || net.isIPv6(primary.address) ? 6 : 4;
+  return {
+    normalizedUrl,
+    hostname,
+    pinnedAddress: primary.address,
+    pinnedFamily: family,
+    addresses: records,
+  };
+}
+
+export async function assertPublicResolvableUrl(
+  rawInput: string,
+  options?: {
+    requireHttps?: boolean;
+    lookup?: DnsLookupFn;
+  },
+): Promise<string> {
+  const pinned = await resolvePublicUrlPinned(rawInput, options);
+  return pinned.normalizedUrl;
+}
+
+export type PinnedTransportFn = (params: {
+  url: URL;
+  pinnedAddress: string;
+  pinnedFamily: 4 | 6;
+  method: string;
+  headers: Record<string, string>;
+  timeoutMs: number;
+}) => Promise<Response>;
+
+/**
+ * Performs a single HTTP(S) request via Node native http/https with a custom lookup
+ * callback pinned to the already-validated public IP and proper Host + TLS SNI servername,
+ * eliminating DNS rebinding TOCTOU.
+ */
+export function pinnedNodeRequest(params: {
+  url: URL;
+  pinnedAddress: string;
+  pinnedFamily: 4 | 6;
+  method: string;
+  headers: Record<string, string>;
+  timeoutMs: number;
+}): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    const isHttps = params.url.protocol === "https:";
+    const transport = isHttps ? https : http;
+
+    const pinnedLookup: http.AgentOptions["lookup"] = (
+      _hostname,
+      lookupOptions,
+      callback,
+    ) => {
+      if (lookupOptions && "all" in lookupOptions && lookupOptions.all) {
+        (
+          callback as unknown as (
+            err: null,
+            addrs: Array<{ address: string; family: number }>,
+          ) => void
+        )(null, [{ address: params.pinnedAddress, family: params.pinnedFamily }]);
+        return;
+      }
+      callback(null, params.pinnedAddress, params.pinnedFamily);
+    };
+
+    const reqOptions: https.RequestOptions = {
+      protocol: params.url.protocol,
+      hostname: params.url.hostname,
+      port: params.url.port ? Number(params.url.port) : isHttps ? 443 : 80,
+      path: `${params.url.pathname}${params.url.search}`,
+      method: params.method,
+      headers: {
+        Host: params.url.host,
+        ...params.headers,
+      },
+      lookup: pinnedLookup,
+      timeout: params.timeoutMs,
+      ...(isHttps ? { servername: params.url.hostname } : {}),
+    };
+
+    const req = transport.request(reqOptions, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer | string) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      res.on("end", () => {
+        const resHeaders = new Headers();
+        for (const [key, val] of Object.entries(res.headers)) {
+          if (Array.isArray(val)) {
+            for (const item of val) resHeaders.append(key, item);
+          } else if (typeof val === "string") {
+            resHeaders.set(key, val);
+          }
+        }
+        const status = res.statusCode ?? 502;
+        const body =
+          status === 204 || status === 304 || (status >= 300 && status < 400)
+            ? null
+            : new Uint8Array(Buffer.concat(chunks));
+        resolve(new Response(body, { status, headers: resHeaders }));
+      });
+      res.on("error", reject);
+    });
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`Pinned request timed out after ${params.timeoutMs}ms.`));
+    });
+    req.on("error", reject);
+    req.end();
+  });
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /**
- * Performs a fetch with redirect: "manual", verifying every hop (initial URL and
- * each Location target) through full URL + DNS public-IP SSRF checks.
+ * Fetches a public URL with manual redirect handling and DNS-pinned sockets:
+ * every hop resolves DNS once, rejects private/reserved IPs, and connects directly
+ * to the validated pinned public IP with Host & TLS SNI preserved (no TOCTOU).
  */
 export async function safeFetchWithRedirectGuard(
   rawUrl: string,
   options?: {
     requireHttps?: boolean;
     maxRedirects?: number;
-    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
     lookup?: DnsLookupFn;
+    pinnedTransport?: PinnedTransportFn;
+    fetchImpl?: typeof fetch;
     init?: RequestInit;
   },
 ): Promise<Response> {
   const maxRedirects = options?.maxRedirects ?? 5;
-  const fetchImpl = options?.fetchImpl ?? fetch;
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+  const method = (options?.init?.method ?? "GET").toUpperCase();
+  const baseHeaders: Record<string, string> = {};
+  if (options?.init?.headers) {
+    new Headers(options.init.headers).forEach((val, key) => {
+      baseHeaders[key] = val;
+    });
+  }
 
-  let currentUrl = await assertPublicResolvableUrl(rawUrl, {
+  let current = await resolvePublicUrlPinned(rawUrl, {
     requireHttps: options?.requireHttps,
     lookup: options?.lookup,
   });
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const response = await fetchImpl(currentUrl, {
-      ...options?.init,
-      redirect: "manual",
-    });
+    let response: Response;
+    if (options?.fetchImpl) {
+      response = await options.fetchImpl(current.normalizedUrl, {
+        ...options.init,
+        redirect: "manual",
+      });
+    } else {
+      const transport = options?.pinnedTransport ?? pinnedNodeRequest;
+      response = await transport({
+        url: new URL(current.normalizedUrl),
+        pinnedAddress: current.pinnedAddress,
+        pinnedFamily: current.pinnedFamily,
+        method,
+        headers: baseHeaders,
+        timeoutMs,
+      });
+    }
 
     if (!REDIRECT_STATUSES.has(response.status)) {
       return response;
@@ -376,8 +508,8 @@ export async function safeFetchWithRedirectGuard(
       throw new Error("Redirect response is missing a Location header.");
     }
 
-    const resolvedTarget = new URL(location, currentUrl).toString();
-    currentUrl = await assertPublicResolvableUrl(resolvedTarget, {
+    const resolvedTarget = new URL(location, current.normalizedUrl).toString();
+    current = await resolvePublicUrlPinned(resolvedTarget, {
       requireHttps: options?.requireHttps,
       lookup: options?.lookup,
     });

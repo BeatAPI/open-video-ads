@@ -9,6 +9,7 @@ import {
 import {
   buildStoryboardLlmMessages,
   composeVideoPromptFromActs,
+  normalizeActsToModelDuration,
   parseLlmStoryboardResponse,
 } from "./storyboard";
 import type {
@@ -99,14 +100,11 @@ export function sanitizeSensitiveText(raw: string, apiKey?: string): string {
   if (apiKey && apiKey.trim().length > 0) {
     result = result.split(apiKey.trim()).join("[REDACTED]");
   }
-  // Redact Authorization: Bearer <token> or bare Bearer <token>
   result = result.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1[REDACTED]");
-  // Redact common secret key prefixes (e.g., sk-..., sk_live_..., beatapi_...)
   result = result.replace(
     /\b(?:sk|pk|rk|ba|beatapi|bt)[-_][A-Za-z0-9_-]{8,}\b/gi,
     "[REDACTED]",
   );
-  // Redact key/token assignments in echoed headers or query strings
   result = result.replace(
     /((?:api[_-]?key|access[_-]?token|authorization)\s*[:=]\s*["']?)[^\s"',;}\]]+/gi,
     "$1[REDACTED]",
@@ -114,9 +112,35 @@ export function sanitizeSensitiveText(raw: string, apiKey?: string): string {
   return result;
 }
 
-// Server-side in-memory idempotency guard to prevent double submission / double billing
-// when clients retry or double-click with the same payload, and reject key reuse with
-// a different payload using HTTP 409 idempotency_conflict.
+const SAFE_ERROR_CODE_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
+
+/**
+ * Sanitizes upstream error codes so secrets or arbitrary echoed headers can
+ * never leak through `code` / `errorCode` response fields.
+ */
+export function sanitizeErrorCode(
+  rawCode: unknown,
+  apiKey?: string,
+  fallback = "UPSTREAM_ERROR",
+): string {
+  if (typeof rawCode !== "string") return fallback;
+  const trimmed = rawCode.trim();
+  if (!trimmed) return fallback;
+
+  const redacted = sanitizeSensitiveText(trimmed, apiKey);
+  if (redacted !== trimmed || redacted.includes("[REDACTED]")) {
+    return fallback;
+  }
+  if (!SAFE_ERROR_CODE_REGEX.test(redacted)) {
+    return fallback;
+  }
+  // Extra guard: never echo key-like prefix tokens as error codes
+  if (/^(?:sk|pk|rk|ba|beatapi|bt)[-_]/i.test(redacted)) {
+    return fallback;
+  }
+  return redacted;
+}
+
 interface IdempotentEntry {
   payloadHash: string;
   promise: Promise<RenderTaskState>;
@@ -139,16 +163,19 @@ function pruneIdempotencyStore(now: number): void {
 }
 
 async function parseErrorResponse(res: Response, apiKey: string): Promise<BeatApiError> {
-  let code = `http_${res.status}`;
+  let rawCode: unknown = `http_${res.status}`;
   let message = `BeatAPI request failed with status ${res.status}.`;
   let retryable = res.status === 429 || res.status >= 500;
 
   try {
     const body = (await res.json()) as {
-      error?: { code?: string; message?: string; retryable?: boolean };
+      error?: { code?: unknown; message?: string; retryable?: boolean };
+      code?: unknown;
       message?: string;
     };
-    if (body?.error?.code) code = body.error.code;
+    if (body?.error?.code !== undefined) rawCode = body.error.code;
+    else if (body?.code !== undefined) rawCode = body.code;
+
     if (body?.error?.message) message = body.error.message;
     else if (body?.message) message = body.message;
     if (typeof body?.error?.retryable === "boolean") retryable = body.error.retryable;
@@ -163,7 +190,8 @@ async function parseErrorResponse(res: Response, apiKey: string): Promise<BeatAp
     }
   }
 
-  return new BeatApiError(sanitizeSensitiveText(message, apiKey), res.status, code, retryable);
+  const safeCode = sanitizeErrorCode(rawCode, apiKey, "UPSTREAM_ERROR");
+  return new BeatApiError(sanitizeSensitiveText(message, apiKey), res.status, safeCode, retryable);
 }
 
 interface BeatApiTaskPayload {
@@ -187,6 +215,10 @@ interface BeatApiTaskPayload {
     request_id?: string | null;
     error_code?: string | null;
     error_message?: string | null;
+    error?: {
+      code?: string | null;
+      message?: string | null;
+    } | null;
     created_at?: number;
     updated_at?: number;
   };
@@ -236,6 +268,9 @@ function mapBeatApiTaskToState(params: {
           ? 18
           : 58;
 
+  const rawErrorCode = task.error_code ?? task.error?.code ?? null;
+  const rawErrorMsg = task.error_message ?? task.error?.message ?? null;
+
   return {
     taskId: task.id,
     status,
@@ -267,9 +302,11 @@ function mapBeatApiTaskToState(params: {
     requestId: task.request_id ?? null,
     idempotencyKey: params.idempotencyKey,
     replayed: params.replayed,
-    errorCode: task.error_code ?? null,
-    errorMessage: task.error_message
-      ? sanitizeSensitiveText(task.error_message, params.apiKey)
+    errorCode: rawErrorCode
+      ? sanitizeErrorCode(rawErrorCode, params.apiKey, "UPSTREAM_ERROR")
+      : null,
+    errorMessage: rawErrorMsg
+      ? sanitizeSensitiveText(rawErrorMsg, params.apiKey)
       : null,
     createdAt: task.created_at
       ? new Date(task.created_at * 1000).toISOString()
@@ -371,6 +408,7 @@ export class BeatApiClient {
       style: params.style,
       aspectRatio: params.aspectRatio,
       totalDurationSec: params.totalDurationSec,
+      model: params.model,
     });
 
     const payload = {
@@ -421,7 +459,7 @@ export class BeatApiClient {
           lastError = new BeatApiError(
             sanitizeSensitiveText(err.message, this.config.apiKey),
             err.status,
-            err.code,
+            sanitizeErrorCode(err.code, this.config.apiKey),
             err.retryable,
           );
           if (!lastError.retryable) throw lastError;
@@ -453,30 +491,20 @@ export class BeatApiClient {
       ? params.storyboard.resolution
       : modelOption.defaultResolution;
 
-    // Ensure duration is derived consistently from storyboard acts / totalDurationSec
-    const actsDuration = params.storyboard.acts.reduce(
-      (sum, act) => sum + Math.max(1, Math.round(act.durationSec || 0)),
-      0,
-    );
-    const duration = Math.max(
-      4,
-      Math.min(
-        30,
-        Math.round(actsDuration > 0 ? actsDuration : params.storyboard.totalDurationSec),
-      ),
-    );
+    // Single-source normalization: aligns acts sum, pricing, and BeatAPI duration identically
+    const { acts: normalizedActs, totalDurationSec: duration } =
+      normalizeActsToModelDuration(params.storyboard.acts, modelOption.id);
 
+    // Always recompose prompt & audio direction from current acts + aspectRatio so framing never goes stale
     const recomposed = composeVideoPromptFromActs({
       productTitle: params.storyboard.productTitle,
       brand: params.storyboard.productTitle.split(" ")[0] || "Brand",
       style: params.storyboard.style,
       aspectRatio: params.storyboard.aspectRatio,
-      acts: params.storyboard.acts,
+      acts: normalizedActs,
     });
 
-    const prompt = (
-      params.storyboard.combinedVideoPrompt?.trim() || recomposed.combinedVideoPrompt
-    ).slice(0, 5000);
+    const prompt = recomposed.combinedVideoPrompt.slice(0, 5000);
 
     const body: Record<string, unknown> = {
       model: modelOption.id,
@@ -488,9 +516,7 @@ export class BeatApiClient {
     };
 
     if (modelOption.supportsAudioPrompt && body.generate_audio === true) {
-      const audioPrompt = (
-        params.storyboard.audioDirection?.trim() || recomposed.audioDirection
-      ).slice(0, 2000);
+      const audioPrompt = recomposed.audioDirection.slice(0, 2000);
       if (audioPrompt) {
         body.audio_prompt = audioPrompt;
       }
@@ -508,9 +534,32 @@ export class BeatApiClient {
     referenceImageUrl?: string | null;
     idempotencyKey?: string;
   }): Promise<RenderTaskState> {
+    let validatedReferenceImage: string | null = null;
+    const rawRef = params.referenceImageUrl?.trim();
+    if (rawRef && !rawRef.startsWith("/samples/")) {
+      try {
+        validatedReferenceImage = await assertPublicResolvableUrl(rawRef, {
+          requireHttps: true,
+          lookup: this.dnsLookup,
+        });
+      } catch (err) {
+        throw new BeatApiError(
+          sanitizeSensitiveText(
+            err instanceof Error
+              ? `Invalid reference image URL: ${err.message}`
+              : "Invalid reference image URL.",
+            this.config.apiKey,
+          ),
+          400,
+          "invalid_reference_image",
+          false,
+        );
+      }
+    }
+
     const body = this.buildVideoTaskBody({
       storyboard: params.storyboard,
-      referenceImageUrl: params.referenceImageUrl,
+      referenceImageUrl: validatedReferenceImage,
     });
 
     const payloadHash = hashCanonicalPayload(body);

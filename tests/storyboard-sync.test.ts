@@ -4,11 +4,20 @@ import { SAMPLE_PRODUCTS } from "@/lib/catalog";
 import { estimatePipelineCost, FALLBACK_PRICING_SNAPSHOT } from "@/lib/pricing";
 import {
   buildHeuristicStoryboard,
+  parseLlmStoryboardResponse,
+  syncStoryboardAspectRatio,
   syncStoryboardDuration,
   updateStoryboardAct,
 } from "@/lib/storyboard";
 
-describe("Duration, storyboard acts, pricing, and render payload synchronization", () => {
+describe("Duration, aspect framing, pricing, and render payload synchronization", () => {
+  const client = new BeatApiClient({
+    apiKey: "test-key",
+    apiBaseUrl: "https://api.beatapi.io",
+    textBaseUrl: "https://direct.beatapi.io",
+    scriptModel: "deepseek-v4.1-flash",
+  });
+
   it("keeps 6s selection strictly synced after editing storyboard acts (regression for 6s -> 9s drift)", () => {
     const product = SAMPLE_PRODUCTS[0];
     const initial = buildHeuristicStoryboard({
@@ -22,13 +31,11 @@ describe("Duration, storyboard acts, pricing, and render payload synchronization
     expect(initial.totalDurationSec).toBe(9);
     expect(initial.acts.reduce((sum, a) => sum + a.durationSec, 0)).toBe(9);
 
-    // User switches duration slider to 6s
     const resized = syncStoryboardDuration(initial, 6, product.brand);
     expect(resized.totalDurationSec).toBe(6);
     expect(resized.acts.reduce((sum, a) => sum + a.durationSec, 0)).toBe(6);
     expect(resized.combinedVideoPrompt).toContain("[0s-2s");
 
-    // User then edits Act 1 copy — totalDurationSec MUST stay 6s, never revert to 9s
     const edited = updateStoryboardAct(
       resized,
       0,
@@ -39,7 +46,6 @@ describe("Duration, storyboard acts, pricing, and render payload synchronization
     expect(edited.acts.reduce((sum, a) => sum + a.durationSec, 0)).toBe(6);
     expect(edited.combinedVideoPrompt).toContain("Stop scrolling");
 
-    // Cost estimate and final BeatAPI task body must both reflect exact 6s duration
     const quote = estimatePipelineCost({
       model: edited.model,
       resolution: edited.resolution,
@@ -50,28 +56,97 @@ describe("Duration, storyboard acts, pricing, and render payload synchronization
     const renderLine = quote.breakdown.find((b) => b.step === "render");
     expect(renderLine?.estimatedUsd).toBeCloseTo(0.06, 6);
 
-    const client = new BeatApiClient({
-      apiKey: "test-key",
-      apiBaseUrl: "https://api.beatapi.io",
-      textBaseUrl: "https://direct.beatapi.io",
-      scriptModel: "deepseek-v4.1-flash",
-    });
     const body = client.buildVideoTaskBody({ storyboard: edited });
     expect(body.duration).toBe(6);
   });
 
-  it("recalculates totalDurationSec when an individual act duration is edited", () => {
+  it("normalizes over-limit 3x6=18s LLM acts identically across parser, pricing, and BeatAPI body (15s)", () => {
     const product = SAMPLE_PRODUCTS[1];
-    const sb = buildHeuristicStoryboard({
+    const llm18s = JSON.stringify({
+      acts: [
+        {
+          actNumber: 1,
+          label: "Hook",
+          durationSec: 6,
+          visualPrompt: "Close-up pour on mountain table.",
+          audioScript: "Cafe espresso anywhere.",
+          cameraDirection: "Push in",
+          onScreenText: "20-Bar Espresso",
+        },
+        {
+          actNumber: 2,
+          label: "Proof",
+          durationSec: 6,
+          visualPrompt: "USB-C heating cold water in 3 minutes.",
+          audioScript: "Heats cold water fast.",
+          cameraDirection: "Macro pan",
+          onScreenText: "Self-Heating",
+        },
+        {
+          actNumber: 3,
+          label: "CTA",
+          durationSec: 6,
+          visualPrompt: "Clean hero packshot next to cup.",
+          audioScript: "Order Nomad today.",
+          cameraDirection: "Locked hero",
+          onScreenText: "$129 · Shop Now",
+        },
+      ],
+    });
+
+    const parsed = parseLlmStoryboardResponse({
+      rawText: llm18s,
       product,
       style: "studio",
-      aspectRatio: "16:9",
-      model: "seedance-2.6",
+      aspectRatio: "9:16",
+      model: "muse-video-2",
+      totalDurationSec: 15,
+      scriptModel: "deepseek-v4.1-flash",
+    });
+
+    // Must be clamped to 15s everywhere (no 18s submit vs 15s pricing split)
+    expect(parsed.totalDurationSec).toBe(15);
+    expect(parsed.acts.reduce((sum, a) => sum + a.durationSec, 0)).toBe(15);
+
+    const quote = estimatePipelineCost({
+      model: parsed.model,
+      resolution: parsed.resolution,
+      durationSec: parsed.totalDurationSec,
+      pricingTable: FALLBACK_PRICING_SNAPSHOT,
+      includeWebRead: false,
+    });
+    expect(quote.breakdown.find((b) => b.step === "render")?.estimatedUsd).toBeCloseTo(
+      0.15,
+      6,
+    );
+
+    const body = client.buildVideoTaskBody({ storyboard: parsed });
+    expect(body.duration).toBe(15);
+  });
+
+  it("updates prompt framing cleanly when switching from 9:16 vertical to 16:9 widescreen", () => {
+    const product = SAMPLE_PRODUCTS[2];
+    const vertical = buildHeuristicStoryboard({
+      product,
+      style: "studio",
+      aspectRatio: "9:16",
+      model: "muse-video-2",
       totalDurationSec: 9,
       sourceMode: "demo",
     });
-    const updated = updateStoryboardAct(sb, 1, { durationSec: 6 }, product.brand);
-    expect(updated.totalDurationSec).toBe(11);
-    expect(updated.acts.reduce((sum, a) => sum + a.durationSec, 0)).toBe(11);
+    expect(vertical.combinedVideoPrompt).toContain("vertical 9:16");
+
+    const wide = syncStoryboardAspectRatio(vertical, "16:9", product.brand);
+    expect(wide.aspectRatio).toBe("16:9");
+    expect(wide.combinedVideoPrompt).toContain("widescreen 16:9");
+    expect(wide.combinedVideoPrompt).not.toContain("9:16");
+
+    // Even if a stale prompt had 9:16 text, buildVideoTaskBody recomposes framing from aspectRatio
+    const body = client.buildVideoTaskBody({
+      storyboard: { ...vertical, aspectRatio: "16:9" },
+    });
+    expect(body.aspect_ratio).toBe("16:9");
+    expect(String(body.prompt)).toContain("widescreen 16:9");
+    expect(String(body.prompt)).not.toContain("9:16");
   });
 });

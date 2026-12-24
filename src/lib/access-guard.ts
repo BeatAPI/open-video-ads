@@ -28,6 +28,15 @@ export function clearAccessGuardRateLimits(): void {
   rateBuckets.clear();
 }
 
+export function isAccessTokenConfigured(): boolean {
+  return Boolean(process.env.OPEN_VIDEO_ADS_ACCESS_TOKEN?.trim());
+}
+
+export function isTrustProxyEnabled(override?: boolean): boolean {
+  if (typeof override === "boolean") return override;
+  return process.env.OPEN_VIDEO_ADS_TRUST_PROXY?.trim().toLowerCase() === "true";
+}
+
 function timingSafeTokenEquals(expected: string, provided: string): boolean {
   const a = Buffer.from(expected, "utf8");
   const b = Buffer.from(provided, "utf8");
@@ -35,17 +44,31 @@ function timingSafeTokenEquals(expected: string, provided: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-export function extractClientIp(headers: Headers): string {
-  const xff = headers.get("x-forwarded-for");
-  if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return first;
+/**
+ * Resolves the client rate-limit bucket key.
+ * Forwarding headers (X-Forwarded-For, X-Real-IP, CF-Connecting-IP) are spoofable
+ * when exposed directly, so they are ONLY trusted when OPEN_VIDEO_ADS_TRUST_PROXY=true.
+ */
+export function extractClientBucket(params: {
+  headers: Headers;
+  remoteAddress?: string | null;
+  trustProxy?: boolean;
+}): string {
+  if (isTrustProxyEnabled(params.trustProxy)) {
+    const xff = params.headers.get("x-forwarded-for");
+    if (xff) {
+      const first = xff.split(",")[0]?.trim();
+      if (first) return `proxy:${first}`;
+    }
+    const realIp = params.headers.get("x-real-ip")?.trim();
+    if (realIp) return `proxy:${realIp}`;
+    const cfIp = params.headers.get("cf-connecting-ip")?.trim();
+    if (cfIp) return `proxy:${cfIp}`;
   }
-  const realIp = headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  const cfIp = headers.get("cf-connecting-ip")?.trim();
-  if (cfIp) return cfIp;
-  return "local";
+
+  const socketIp = params.remoteAddress?.trim();
+  if (socketIp) return `socket:${socketIp}`;
+  return "direct:default";
 }
 
 function extractProvidedAccessToken(headers: Headers): string | null {
@@ -76,11 +99,14 @@ function resolveRateLimitConfig(scope: GuardScope): {
 /**
  * Protects Live Mode API endpoints from public abuse:
  * 1. If OPEN_VIDEO_ADS_ACCESS_TOKEN is configured, requires a matching X-Access-Token or Bearer token.
- * 2. Applies an in-memory per-IP sliding-window rate limit per endpoint scope.
+ * 2. Applies an in-memory per-client sliding-window rate limit per endpoint scope without trusting
+ *    unverified forwarding headers unless OPEN_VIDEO_ADS_TRUST_PROXY=true.
  */
 export function enforceLiveApiGuard(params: {
   headers: Headers;
   scope: GuardScope;
+  remoteAddress?: string | null;
+  trustProxy?: boolean;
   nowMs?: number;
   accessToken?: string;
   maxRequestsOverride?: number;
@@ -110,8 +136,12 @@ export function enforceLiveApiGuard(params: {
   const maxRequests = params.maxRequestsOverride ?? defaultMax;
   const windowMs = params.windowMsOverride ?? defaultWindow;
 
-  const ip = extractClientIp(params.headers);
-  const bucketKey = `${params.scope}:${ip}`;
+  const clientBucket = extractClientBucket({
+    headers: params.headers,
+    remoteAddress: params.remoteAddress,
+    trustProxy: params.trustProxy,
+  });
+  const bucketKey = `${params.scope}:${clientBucket}`;
   const bucket = rateBuckets.get(bucketKey) ?? { timestamps: [] };
 
   const cutoff = nowMs - windowMs;

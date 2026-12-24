@@ -4,9 +4,11 @@ import {
   assertPublicResolvableUrl,
   isPrivateOrReservedIp,
   isSafeHttpsAssetUrl,
+  resolvePublicUrlPinned,
   safeFetchWithRedirectGuard,
   validatePublicHttpUrl,
   type DnsLookupFn,
+  type PinnedTransportFn,
 } from "@/lib/security";
 
 describe("URL validation, DNS SSRF & redirect protection", () => {
@@ -147,5 +149,41 @@ describe("URL validation, DNS SSRF & redirect protection", () => {
     expect(validRedirectFetch.mock.calls[0]?.[1]).toMatchObject({
       redirect: "manual",
     });
+
+    // Verify DNS-pinned transport connects directly to validated public IP per hop (no TOCTOU)
+    const hopLookup: DnsLookupFn = vi
+      .fn()
+      .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }])
+      .mockResolvedValueOnce([{ address: "151.101.1.69", family: 4 }]);
+
+    const pinnedInfo = await resolvePublicUrlPinned("https://media.beatapi.io/a.mp4", {
+      requireHttps: true,
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
+    expect(pinnedInfo.pinnedAddress).toBe("93.184.216.34");
+    expect(pinnedInfo.pinnedFamily).toBe(4);
+
+    const pinnedTransport = vi
+      .fn<PinnedTransportFn>()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { Location: "https://cdn.beatapi.io/b.mp4" },
+        }),
+      )
+      .mockResolvedValueOnce(new Response("ok-pinned", { status: 200 }));
+
+    const pinnedRes = await safeFetchWithRedirectGuard(
+      "https://media.beatapi.io/a.mp4",
+      {
+        requireHttps: true,
+        lookup: hopLookup,
+        pinnedTransport,
+      },
+    );
+    expect(pinnedRes.status).toBe(200);
+    expect(pinnedTransport).toHaveBeenCalledTimes(2);
+    expect(pinnedTransport.mock.calls[0]?.[0].pinnedAddress).toBe("93.184.216.34");
+    expect(pinnedTransport.mock.calls[1]?.[0].pinnedAddress).toBe("151.101.1.69");
   });
 });

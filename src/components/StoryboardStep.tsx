@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  AlertTriangle,
   ArrowLeft,
   Camera,
   DollarSign,
@@ -37,6 +38,8 @@ interface StoryboardStepProps {
   durationSec: number;
   storyboard: Storyboard | null;
   estimate: CostEstimate | null;
+  pricingStatus: "idle" | "loading" | "ready" | "error";
+  pricingError: string | null;
   generatingScript: boolean;
   submittingRender: boolean;
   error: string | null;
@@ -45,6 +48,7 @@ interface StoryboardStepProps {
   onChangeModel: (model: VideoModelId) => void;
   onChangeResolution: (res: VideoResolution) => void;
   onChangeDuration: (sec: number) => void;
+  onRetryPricing: () => void;
   onRegenerateStoryboard: () => void;
   onUpdateStoryboard: (next: Storyboard) => void;
   onBack: () => void;
@@ -61,6 +65,8 @@ export function StoryboardStep({
   durationSec,
   storyboard,
   estimate,
+  pricingStatus,
+  pricingError,
   generatingScript,
   submittingRender,
   error,
@@ -69,6 +75,7 @@ export function StoryboardStep({
   onChangeModel,
   onChangeResolution,
   onChangeDuration,
+  onRetryPricing,
   onRegenerateStoryboard,
   onUpdateStoryboard,
   onBack,
@@ -428,27 +435,60 @@ export function StoryboardStep({
             <div className="mt-4 flex items-baseline justify-between border-b border-[#F3F4F6] pb-4">
               <span className="text-xs text-[#6B7280]">Estimated run total</span>
               <span className="font-mono text-2xl font-semibold tracking-tight text-[#111827] tabular-nums">
-                {estimate ? `$${estimate.totalUsd.toFixed(4)}` : "—"}
+                {pricingStatus === "loading"
+                  ? "Updating..."
+                  : pricingStatus === "error"
+                    ? "Unavailable"
+                    : estimate
+                      ? `$${estimate.totalUsd.toFixed(4)}`
+                      : "—"}
               </span>
             </div>
 
-            <div className="mt-4 space-y-3">
-              {estimate?.breakdown.map((line) => (
-                <div key={line.step} className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-[#111827]">
-                      {line.label}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-[#6B7280]">
-                      {line.unitDetail}
-                    </div>
+            {pricingStatus === "error" && (
+              <div
+                role="alert"
+                className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                  <div className="space-y-2">
+                    <p className="leading-relaxed">
+                      {pricingError ||
+                        "Cost estimate is stale or failed to refresh. Retry pricing before submitting."}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onRetryPricing}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#111827] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#1F2937]"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Retry Pricing
+                    </button>
                   </div>
-                  <span className="shrink-0 font-mono text-xs font-medium text-[#111827] tabular-nums">
-                    ${line.estimatedUsd.toFixed(4)}
-                  </span>
                 </div>
-              ))}
-            </div>
+              </div>
+            )}
+
+            {pricingStatus !== "error" && (
+              <div className="mt-4 space-y-3">
+                {estimate?.breakdown.map((line) => (
+                  <div key={line.step} className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-[#111827]">
+                        {line.label}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[#6B7280]">
+                        {line.unitDetail}
+                      </div>
+                    </div>
+                    <span className="shrink-0 font-mono text-xs font-medium text-[#111827] tabular-nums">
+                      ${line.estimatedUsd.toFixed(4)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             <div className="mt-4 rounded-xl border border-[#F3F4F6] bg-[#FAFAFA] p-3 text-[11px] leading-relaxed text-[#6B7280]">
               <div className="flex items-center justify-between font-medium text-[#374151]">
@@ -480,7 +520,13 @@ export function StoryboardStep({
 
             <button
               type="button"
-              disabled={!storyboard || submittingRender || generatingScript}
+              disabled={
+                !storyboard ||
+                submittingRender ||
+                generatingScript ||
+                pricingStatus !== "ready" ||
+                !estimate
+              }
               onClick={onSubmitRender}
               className="mt-4 inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#111827] px-4 text-sm font-medium text-white transition hover:bg-[#1F2937] disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -489,6 +535,13 @@ export function StoryboardStep({
                   <Loader2 className="h-4 w-4 animate-spin" />
                   Submitting Render Task...
                 </>
+              ) : pricingStatus === "loading" ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Syncing Live Pricing...
+                </>
+              ) : pricingStatus === "error" ? (
+                <>Retry Pricing Before Rendering</>
               ) : mode === "live" ? (
                 <>
                   <Sparkles className="h-4 w-4" />

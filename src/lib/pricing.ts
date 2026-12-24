@@ -1,4 +1,4 @@
-import { BEATAPI_LINKS, getVideoModelOption } from "./catalog";
+import { BEATAPI_LINKS, getVideoModelOption, normalizeDurationForModel } from "./catalog";
 import type { CostEstimate, CostLineItem, VideoModelId, VideoResolution } from "./types";
 
 interface PricingSpecRow {
@@ -144,10 +144,7 @@ export function estimatePipelineCost(params: {
       ? params.resolution
       : modelOption.defaultResolution;
 
-  const durationSec = Math.max(
-    modelOption.minDurationSec,
-    Math.min(modelOption.maxDurationSec, Math.round(params.durationSec)),
-  );
+  const durationSec = normalizeDurationForModel(modelOption.id, params.durationSec);
 
   const specId =
     modelOption.pricingSpecByResolution[resolution] ??

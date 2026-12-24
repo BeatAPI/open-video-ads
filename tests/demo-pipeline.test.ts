@@ -74,6 +74,27 @@ describe("Zero-key Demo Mode end-to-end pipeline", () => {
       }),
     ).toThrow(DemoIdempotencyConflictError);
 
+    // Changing referenceImageUrl with the same idempotency key also triggers 409 conflict
+    expect(() =>
+      createDemoRenderTask({
+        storyboard,
+        product,
+        referenceImageUrl: "/samples/nomad-espresso.svg",
+        idempotencyKey: "demo-idem-key-1",
+        nowMs: t0 + 350,
+      }),
+    ).toThrow(DemoIdempotencyConflictError);
+
+    // Changing aspectRatio with the same idempotency key also triggers 409 conflict
+    expect(() =>
+      createDemoRenderTask({
+        storyboard: { ...storyboard, aspectRatio: "16:9" },
+        product,
+        idempotencyKey: "demo-idem-key-1",
+        nowMs: t0 + 360,
+      }),
+    ).toThrow(DemoIdempotencyConflictError);
+
     // Progress through queued -> processing -> succeeded
     const mid = getDemoRenderTask(task.taskId, t0 + 1500);
     expect(mid?.status).toBe("processing");

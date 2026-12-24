@@ -3,6 +3,7 @@ import {
   BeatApiClient,
   BeatApiError,
   clearRenderIdempotencyStore,
+  sanitizeErrorCode,
   sanitizeSensitiveText,
 } from "@/lib/beatapi-client";
 import { SAMPLE_PRODUCTS } from "@/lib/catalog";
@@ -193,7 +194,49 @@ describe("BeatApiClient (mocked transport, idempotency conflict, & key redaction
     expect(state.actualChargedUsd).toBe(0.09);
   });
 
-  it("redacts apiKey, Bearer headers, and sk-* key patterns across all error paths", async () => {
+  it("rejects referenceImageUrl that resolves to a private IP or uses non-HTTPS before calling BeatAPI", async () => {
+    const mockFetch = vi.fn();
+    const privateRefLookup: DnsLookupFn = async () => [
+      { address: "169.254.169.254", family: 4 },
+    ];
+    const client = new BeatApiClient(config, mockFetch as unknown as typeof fetch, {
+      dnsLookup: privateRefLookup,
+    });
+    const storyboard = buildHeuristicStoryboard({
+      product: SAMPLE_PRODUCTS[0],
+      style: "ugc",
+      aspectRatio: "9:16",
+      model: "muse-video-2",
+      totalDurationSec: 9,
+      sourceMode: "live",
+    });
+
+    await expect(
+      client.createVideoTask({
+        storyboard,
+        referenceImageUrl: "https://rebind-img.example.com/photo.jpg",
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof BeatApiError &&
+        err.status === 400 &&
+        err.code === "invalid_reference_image",
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("redacts apiKey, Bearer headers, and sk-* key patterns across messages AND code/errorCode fields", async () => {
+    expect(sanitizeErrorCode("rate_limit_exceeded", SECRET_KEY)).toBe(
+      "rate_limit_exceeded",
+    );
+    expect(sanitizeErrorCode(SECRET_KEY, SECRET_KEY)).toBe("UPSTREAM_ERROR");
+    expect(sanitizeErrorCode("sk-proj-secret123456", SECRET_KEY)).toBe(
+      "UPSTREAM_ERROR",
+    );
+    expect(sanitizeErrorCode(`Bearer ${SECRET_KEY}`, SECRET_KEY)).toBe(
+      "UPSTREAM_ERROR",
+    );
+
     const leaked = sanitizeSensitiveText(
       `Upstream echoed Authorization: Bearer eyJhbGciOi123456 and key sk-live-9876543210abc plus ${SECRET_KEY}`,
       SECRET_KEY,
@@ -207,7 +250,7 @@ describe("BeatApiClient (mocked transport, idempotency conflict, & key redaction
       new Response(
         JSON.stringify({
           error: {
-            code: "unauthorized",
+            code: `sk-echo-${SECRET_KEY}`,
             message: `Rejected header Authorization: Bearer ${SECRET_KEY} and alt sk-proj-abcdef123456`,
           },
         }),
@@ -223,10 +266,34 @@ describe("BeatApiClient (mocked transport, idempotency conflict, & key redaction
       await client.extractProduct("https://shop.example.com/item");
       expect.unreachable("Should have thrown");
     } catch (err) {
-      const msg = (err as Error).message;
-      expect(msg).not.toContain(SECRET_KEY);
-      expect(msg).not.toContain("sk-proj-abcdef123456");
-      expect(msg).toContain("[REDACTED]");
+      const apiErr = err as BeatApiError;
+      expect(apiErr.code).toBe("UPSTREAM_ERROR");
+      expect(apiErr.code).not.toContain(SECRET_KEY);
+      expect(apiErr.message).not.toContain(SECRET_KEY);
+      expect(apiErr.message).not.toContain("sk-proj-abcdef123456");
+      expect(apiErr.message).toContain("[REDACTED]");
     }
+
+    // Also verify task poll sanitizes leaked error_code from failed tasks
+    const pollFetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          data: {
+            id: "task_failed_1",
+            status: "failed",
+            model: "muse-video-2",
+            error_code: SECRET_KEY,
+            error_message: `Upstream rejected ${SECRET_KEY}`,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const pollClient = new BeatApiClient(config, pollFetch as unknown as typeof fetch, {
+      dnsLookup: publicLookup,
+    });
+    const failedState = await pollClient.getTaskStatus({ taskId: "task_failed_1" });
+    expect(failedState.errorCode).toBe("UPSTREAM_ERROR");
+    expect(failedState.errorMessage).not.toContain(SECRET_KEY);
   });
 });

@@ -3,7 +3,10 @@ import { hashCanonicalPayload } from "./beatapi-client";
 import { findSampleByUrl, SAMPLE_PRODUCTS } from "./catalog";
 import { deriveBrandFromUrl, deriveTitleFromUrl } from "./product-parser";
 import { assertPublicHttpUrl } from "./security";
-import { buildHeuristicStoryboard } from "./storyboard";
+import {
+  buildHeuristicStoryboard,
+  normalizeActsToModelDuration,
+} from "./storyboard";
 import type {
   AdStyleId,
   AspectRatio,
@@ -107,16 +110,17 @@ export function generateDemoStoryboard(params: {
 export function createDemoRenderTask(params: {
   storyboard: Storyboard;
   product?: ProductBrief;
+  referenceImageUrl?: string | null;
   idempotencyKey?: string;
   nowMs?: number;
 }): RenderTaskState {
   const nowMs = params.nowMs ?? Date.now();
-  const actsDuration = params.storyboard.acts.reduce(
-    (sum, a) => sum + Math.max(1, Math.round(a.durationSec || 0)),
-    0,
-  );
-  const effectiveDuration =
-    actsDuration > 0 ? actsDuration : params.storyboard.totalDurationSec;
+  const { acts: normalizedActs, totalDurationSec: effectiveDuration } =
+    normalizeActsToModelDuration(params.storyboard.acts, params.storyboard.model);
+
+  const effectiveReferenceImage =
+    params.referenceImageUrl ?? params.product?.selectedImage ?? null;
+  const referenceImagesList = (params.product?.images ?? []).map((img) => img.url);
 
   const payloadFingerprint = {
     url: params.storyboard.productUrl,
@@ -124,7 +128,9 @@ export function createDemoRenderTask(params: {
     aspectRatio: params.storyboard.aspectRatio,
     resolution: params.storyboard.resolution,
     durationSec: effectiveDuration,
-    acts: params.storyboard.acts,
+    referenceImageUrl: effectiveReferenceImage,
+    referenceImages: referenceImagesList,
+    acts: normalizedActs,
   };
   const payloadHash = hashCanonicalPayload(payloadFingerprint);
 
@@ -171,6 +177,7 @@ export function createDemoRenderTask(params: {
     updatedAt: nowIso,
     storyboardSnapshot: {
       ...params.storyboard,
+      acts: normalizedActs,
       totalDurationSec: effectiveDuration,
     },
     productSnapshot: params.product,

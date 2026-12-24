@@ -1,4 +1,8 @@
-import { getAdStyleOption, getVideoModelOption } from "./catalog";
+import {
+  getAdStyleOption,
+  getVideoModelOption,
+  normalizeDurationForModel,
+} from "./catalog";
 import type {
   AdStyleId,
   AppMode,
@@ -10,72 +14,46 @@ import type {
   VideoResolution,
 } from "./types";
 
-export function splitActDurations(totalDurationSec: number): [number, number, number] {
-  const clamped = Math.max(6, Math.min(15, Math.round(totalDurationSec)));
+export function splitActDurations(
+  totalDurationSec: number,
+  modelId: VideoModelId = "muse-video-2",
+): [number, number, number] {
+  const clamped = normalizeDurationForModel(modelId, totalDurationSec);
   const act1 = Math.max(2, Math.round(clamped * 0.3));
   const act3 = Math.max(2, Math.round(clamped * 0.25));
   const act2 = Math.max(2, clamped - act1 - act3);
+  // Guarantee exact sum equals clamped even at lower bound (6s -> [2, 2, 2])
+  const diff = act1 + act2 + act3 - clamped;
+  if (diff !== 0) {
+    return [act1, Math.max(2, act2 - diff), act3];
+  }
   return [act1, act2, act3];
 }
 
-export function syncStoryboardDuration(
-  storyboard: Storyboard,
-  nextTotalDurationSec: number,
-  brand?: string,
-): Storyboard {
-  const [d1, d2, d3] = splitActDurations(nextTotalDurationSec);
-  const durations = [d1, d2, d3];
-  const nextActs = storyboard.acts.map((act, idx) => ({
+export function normalizeActsToModelDuration(
+  acts: StoryboardAct[],
+  modelId: VideoModelId,
+): { acts: StoryboardAct[]; totalDurationSec: number } {
+  const rawSum = acts.reduce(
+    (sum, a) => sum + (Number.isFinite(a.durationSec) ? Math.max(1, Math.round(a.durationSec)) : 0),
+    0,
+  );
+  const target = normalizeDurationForModel(modelId, rawSum);
+  if (rawSum === target && acts.every((a) => a.durationSec >= 2)) {
+    return {
+      acts: acts.map((a) => ({ ...a, durationSec: Math.round(a.durationSec) })),
+      totalDurationSec: target,
+    };
+  }
+  const [d1, d2, d3] = splitActDurations(target, modelId);
+  const split = [d1, d2, d3];
+  const normalizedActs = acts.map((act, idx) => ({
     ...act,
-    durationSec: durations[idx] ?? act.durationSec,
+    durationSec: split[idx] ?? 2,
   }));
-  const totalDurationSec = nextActs.reduce((sum, a) => sum + a.durationSec, 0);
-  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
-    productTitle: storyboard.productTitle,
-    brand: brand || storyboard.productTitle.split(" ")[0] || "Brand",
-    style: storyboard.style,
-    aspectRatio: storyboard.aspectRatio,
-    acts: nextActs,
-  });
-
   return {
-    ...storyboard,
-    totalDurationSec,
-    acts: nextActs,
-    combinedVideoPrompt,
-    audioDirection,
-  };
-}
-
-export function updateStoryboardAct(
-  storyboard: Storyboard,
-  actIndex: number,
-  patch: Partial<StoryboardAct>,
-  brand?: string,
-): Storyboard {
-  const nextActs = storyboard.acts.map((act, idx) => {
-    if (idx !== actIndex) return act;
-    const nextDuration =
-      typeof patch.durationSec === "number" && Number.isFinite(patch.durationSec)
-        ? Math.max(2, Math.min(10, Math.round(patch.durationSec)))
-        : act.durationSec;
-    return { ...act, ...patch, durationSec: nextDuration };
-  });
-  const totalDurationSec = nextActs.reduce((sum, a) => sum + a.durationSec, 0);
-  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
-    productTitle: storyboard.productTitle,
-    brand: brand || storyboard.productTitle.split(" ")[0] || "Brand",
-    style: storyboard.style,
-    aspectRatio: storyboard.aspectRatio,
-    acts: nextActs,
-  });
-
-  return {
-    ...storyboard,
-    acts: nextActs,
-    totalDurationSec,
-    combinedVideoPrompt,
-    audioDirection,
+    acts: normalizedActs,
+    totalDurationSec: normalizedActs.reduce((sum, a) => sum + a.durationSec, 0),
   };
 }
 
@@ -122,6 +100,92 @@ export function composeVideoPromptFromActs(params: {
   return { combinedVideoPrompt, audioDirection };
 }
 
+export function syncStoryboardDuration(
+  storyboard: Storyboard,
+  nextTotalDurationSec: number,
+  brand?: string,
+): Storyboard {
+  const [d1, d2, d3] = splitActDurations(nextTotalDurationSec, storyboard.model);
+  const durations = [d1, d2, d3];
+  const nextActs = storyboard.acts.map((act, idx) => ({
+    ...act,
+    durationSec: durations[idx] ?? act.durationSec,
+  }));
+  const totalDurationSec = nextActs.reduce((sum, a) => sum + a.durationSec, 0);
+  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
+    productTitle: storyboard.productTitle,
+    brand: brand || storyboard.productTitle.split(" ")[0] || "Brand",
+    style: storyboard.style,
+    aspectRatio: storyboard.aspectRatio,
+    acts: nextActs,
+  });
+
+  return {
+    ...storyboard,
+    totalDurationSec,
+    acts: nextActs,
+    combinedVideoPrompt,
+    audioDirection,
+  };
+}
+
+export function syncStoryboardAspectRatio(
+  storyboard: Storyboard,
+  nextAspectRatio: AspectRatio,
+  brand?: string,
+): Storyboard {
+  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
+    productTitle: storyboard.productTitle,
+    brand: brand || storyboard.productTitle.split(" ")[0] || "Brand",
+    style: storyboard.style,
+    aspectRatio: nextAspectRatio,
+    acts: storyboard.acts,
+  });
+
+  return {
+    ...storyboard,
+    aspectRatio: nextAspectRatio,
+    combinedVideoPrompt,
+    audioDirection,
+  };
+}
+
+export function updateStoryboardAct(
+  storyboard: Storyboard,
+  actIndex: number,
+  patch: Partial<StoryboardAct>,
+  brand?: string,
+): Storyboard {
+  const patchedActs = storyboard.acts.map((act, idx) => {
+    if (idx !== actIndex) return act;
+    const nextDuration =
+      typeof patch.durationSec === "number" && Number.isFinite(patch.durationSec)
+        ? Math.max(2, Math.min(10, Math.round(patch.durationSec)))
+        : act.durationSec;
+    return { ...act, ...patch, durationSec: nextDuration };
+  });
+
+  const { acts: normalizedActs, totalDurationSec } = normalizeActsToModelDuration(
+    patchedActs,
+    storyboard.model,
+  );
+  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
+    productTitle: storyboard.productTitle,
+    brand: brand || storyboard.productTitle.split(" ")[0] || "Brand",
+    style: storyboard.style,
+    aspectRatio: storyboard.aspectRatio,
+    acts: normalizedActs,
+  });
+
+  return {
+    ...storyboard,
+    acts: normalizedActs,
+    totalDurationSec,
+    combinedVideoPrompt,
+    audioDirection,
+  };
+}
+
 export function buildHeuristicStoryboard(params: {
   product: ProductBrief;
   style: AdStyleId;
@@ -138,7 +202,7 @@ export function buildHeuristicStoryboard(params: {
       ? params.resolution
       : modelOption.defaultResolution;
 
-  const [d1, d2, d3] = splitActDurations(params.totalDurationSec);
+  const [d1, d2, d3] = splitActDurations(params.totalDurationSec, params.model);
   const totalDurationSec = d1 + d2 + d3;
 
   const point1 =
@@ -284,9 +348,10 @@ export function buildStoryboardLlmMessages(params: {
   style: AdStyleId;
   aspectRatio: AspectRatio;
   totalDurationSec: number;
+  model?: VideoModelId;
 }): Array<{ role: "system" | "user"; content: string }> {
   const styleOption = getAdStyleOption(params.style);
-  const [d1, d2, d3] = splitActDurations(params.totalDurationSec);
+  const [d1, d2, d3] = splitActDurations(params.totalDurationSec, params.model);
 
   return [
     {
@@ -372,7 +437,7 @@ export function parseLlmStoryboardResponse(params: {
   }
 
   const labels: Array<"Hook" | "Proof" | "CTA"> = ["Hook", "Proof", "CTA"];
-  const acts: StoryboardAct[] = [0, 1, 2].map((index) => {
+  const rawActs: StoryboardAct[] = [0, 1, 2].map((index) => {
     const candidate = parsed?.acts?.[index];
     const base = fallback.acts[index];
     const duration =
@@ -408,7 +473,8 @@ export function parseLlmStoryboardResponse(params: {
     };
   });
 
-  const totalDurationSec = acts.reduce((sum, a) => sum + a.durationSec, 0);
+  // Enforce the exact model duration bounds so parsed acts, pricing, and video payload never diverge
+  const { acts, totalDurationSec } = normalizeActsToModelDuration(rawActs, params.model);
   const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
     productTitle: params.product.title,
     brand: params.product.brand,

@@ -4,6 +4,7 @@ import {
   BeatApiClient,
   BeatApiError,
   getServerBeatApiConfig,
+  sanitizeErrorCode,
   sanitizeSensitiveText,
 } from "@/lib/beatapi-client";
 import { getDemoRenderTask } from "@/lib/demo-engine";
@@ -75,7 +76,7 @@ export async function GET(
       return NextResponse.json(
         {
           error: sanitizeSensitiveText(err.message, config.apiKey),
-          code: err.code,
+          code: sanitizeErrorCode(err.code, config.apiKey),
           retryable: err.retryable,
         },
         { status: err.status >= 400 && err.status < 600 ? err.status : 502 },

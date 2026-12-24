@@ -174,6 +174,19 @@ export function getVideoModelOption(modelId: string): VideoModelOption {
   );
 }
 
+/**
+ * Single source of truth for clamping video duration across storyboard parsing,
+ * act editing, pricing estimation, and BeatAPI task submission.
+ */
+export function normalizeDurationForModel(
+  modelId: string,
+  rawSeconds: number,
+): number {
+  const opt = getVideoModelOption(modelId);
+  const rounded = Number.isFinite(rawSeconds) ? Math.round(rawSeconds) : 9;
+  return Math.max(opt.minDurationSec, Math.min(opt.maxDurationSec, rounded));
+}
+
 export function getAdStyleOption(styleId: string): AdStyleOption {
   return AD_STYLES.find((s) => s.id === styleId) ?? AD_STYLES[0];
 }

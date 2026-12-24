@@ -1,14 +1,17 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Clapperboard, ExternalLink, KeyRound, Sparkles } from "lucide-react";
+import { Clapperboard, ExternalLink, KeyRound, Lock, Sparkles, X } from "lucide-react";
 import { BEATAPI_LINKS, getVideoModelOption } from "@/lib/catalog";
 import {
   computePollBackoffMs,
   isRetryablePollStatus,
   MAX_TRANSIENT_POLL_ERRORS,
 } from "@/lib/polling";
-import { syncStoryboardDuration } from "@/lib/storyboard";
+import {
+  syncStoryboardAspectRatio,
+  syncStoryboardDuration,
+} from "@/lib/storyboard";
 import type {
   AdStyleId,
   AppMode,
@@ -25,14 +28,29 @@ import { RenderStep } from "./RenderStep";
 import { StepIndicator } from "./StepIndicator";
 import { StoryboardStep } from "./StoryboardStep";
 
+const ACCESS_TOKEN_STORAGE_KEY = "open_video_ads_access_token";
+
 interface StudioShellProps {
   initialMode: AppMode;
+  initialAccessTokenRequired?: boolean;
 }
 
-export function StudioShell({ initialMode }: StudioShellProps) {
+export function StudioShell({
+  initialMode,
+  initialAccessTokenRequired = false,
+}: StudioShellProps) {
   const [mode, setMode] = useState<AppMode>(initialMode);
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [maxReachedStep, setMaxReachedStep] = useState<1 | 2 | 3>(1);
+
+  // Access Token state (for public Live Mode deployments guarded by OPEN_VIDEO_ADS_ACCESS_TOKEN)
+  const [accessTokenRequired, setAccessTokenRequired] = useState(
+    initialAccessTokenRequired,
+  );
+  const [accessToken, setAccessToken] = useState("");
+  const [tokenModalOpen, setTokenModalOpen] = useState(false);
+  const [tokenDraft, setTokenDraft] = useState("");
+  const [tokenNotice, setTokenNotice] = useState<string | null>(null);
 
   // Step 1 state
   const [urlInput, setUrlInput] = useState("");
@@ -48,6 +66,10 @@ export function StudioShell({ initialMode }: StudioShellProps) {
   const [durationSec, setDurationSec] = useState<number>(9);
   const [storyboard, setStoryboard] = useState<Storyboard | null>(null);
   const [estimate, setEstimate] = useState<CostEstimate | null>(null);
+  const [pricingStatus, setPricingStatus] = useState<
+    "idle" | "loading" | "ready" | "error"
+  >("idle");
+  const [pricingError, setPricingError] = useState<string | null>(null);
   const [generatingScript, setGeneratingScript] = useState(false);
   const [storyboardError, setStoryboardError] = useState<string | null>(null);
 
@@ -59,11 +81,75 @@ export function StudioShell({ initialMode }: StudioShellProps) {
   const [pollWarning, setPollWarning] = useState<string | null>(null);
   const [pollExhausted, setPollExhausted] = useState(false);
 
-  // Idempotency token per storyboard revision to guard against double-click / double charge
+  // Idempotency token per storyboard revision & pricing request sequence guard
   const renderKeyRef = useRef<string>("");
+  const pricingReqIdRef = useRef<number>(0);
+
+  // Hydrate saved session token on mount
+  useEffect(() => {
+    try {
+      const saved = window.sessionStorage.getItem(ACCESS_TOKEN_STORAGE_KEY) ?? "";
+      if (saved) {
+        setAccessToken(saved);
+        setTokenDraft(saved);
+      } else if (initialAccessTokenRequired) {
+        setTokenModalOpen(true);
+      }
+    } catch {
+      // sessionStorage may be unavailable in restricted browsers
+    }
+  }, [initialAccessTokenRequired]);
 
   const rotateRenderKey = () => {
     renderKeyRef.current = `ova_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  };
+
+  // Wrapper that automatically attaches X-Access-Token and opens the token dialog on 401
+  const apiFetch = useCallback(
+    async (input: string, init?: RequestInit): Promise<Response> => {
+      const headers = new Headers(init?.headers);
+      if (accessToken.trim()) {
+        headers.set("X-Access-Token", accessToken.trim());
+      }
+      const res = await fetch(input, { ...init, headers });
+      if (res.status === 401) {
+        setAccessTokenRequired(true);
+        setTokenNotice(
+          "This Live Mode server requires OPEN_VIDEO_ADS_ACCESS_TOKEN. Enter the access token to continue.",
+        );
+        setTokenModalOpen(true);
+      }
+      return res;
+    },
+    [accessToken],
+  );
+
+  const handleSaveAccessToken = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = tokenDraft.trim();
+    setAccessToken(cleaned);
+    setTokenNotice(null);
+    setTokenModalOpen(false);
+    try {
+      if (cleaned) {
+        window.sessionStorage.setItem(ACCESS_TOKEN_STORAGE_KEY, cleaned);
+      } else {
+        window.sessionStorage.removeItem(ACCESS_TOKEN_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleClearAccessToken = () => {
+    setAccessToken("");
+    setTokenDraft("");
+    setTokenNotice(null);
+    try {
+      window.sessionStorage.removeItem(ACCESS_TOKEN_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
   };
 
   const refreshPricing = useCallback(
@@ -73,6 +159,9 @@ export function StudioShell({ initialMode }: StudioShellProps) {
       nextDuration: number,
       isSample: boolean,
     ) => {
+      const reqId = ++pricingReqIdRef.current;
+      setPricingStatus("loading");
+      setPricingError(null);
       try {
         const qs = new URLSearchParams({
           model: nextModel,
@@ -80,15 +169,32 @@ export function StudioShell({ initialMode }: StudioShellProps) {
           duration: String(nextDuration),
           sample: String(isSample),
         });
-        const res = await fetch(`/api/pricing?${qs.toString()}`);
-        if (!res.ok) return;
+        const res = await apiFetch(`/api/pricing?${qs.toString()}`);
+        if (reqId !== pricingReqIdRef.current) return;
+        if (!res.ok) {
+          throw new Error(
+            `Pricing refresh failed (HTTP ${res.status}). Retry pricing so the cost matches your current settings.`,
+          );
+        }
         const data = (await res.json()) as { estimate?: CostEstimate };
-        if (data.estimate) setEstimate(data.estimate);
-      } catch {
-        // Keep previous estimate if transient network error occurs
+        if (reqId !== pricingReqIdRef.current) return;
+        if (!data.estimate) {
+          throw new Error("Pricing API returned an empty estimate.");
+        }
+        setEstimate(data.estimate);
+        setPricingStatus("ready");
+      } catch (err) {
+        if (reqId !== pricingReqIdRef.current) return;
+        setEstimate(null);
+        setPricingStatus("error");
+        setPricingError(
+          err instanceof Error
+            ? err.message
+            : "Unable to refresh live pricing. Retry before submitting.",
+        );
       }
     },
-    [],
+    [apiFetch],
   );
 
   const generateStoryboard = useCallback(
@@ -102,8 +208,10 @@ export function StudioShell({ initialMode }: StudioShellProps) {
     }) => {
       setGeneratingScript(true);
       setStoryboardError(null);
+      setPricingStatus("loading");
+      setPricingError(null);
       try {
-        const res = await fetch("/api/storyboard", {
+        const res = await apiFetch("/api/storyboard", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(params),
@@ -120,10 +228,18 @@ export function StudioShell({ initialMode }: StudioShellProps) {
         setStoryboard(data.storyboard);
         setDurationSec(data.storyboard.totalDurationSec);
         setResolution(data.storyboard.resolution);
-        if (data.estimate) setEstimate(data.estimate);
+        if (data.estimate) {
+          setEstimate(data.estimate);
+          setPricingStatus("ready");
+        } else {
+          setPricingStatus("error");
+          setPricingError("Pricing estimate missing from storyboard response.");
+        }
         if (data.mode) setMode(data.mode);
         rotateRenderKey();
       } catch (err) {
+        setPricingStatus("error");
+        setPricingError("Storyboard or pricing failed to load.");
         setStoryboardError(
           err instanceof Error ? err.message : "Failed to generate storyboard.",
         );
@@ -131,7 +247,7 @@ export function StudioShell({ initialMode }: StudioShellProps) {
         setGeneratingScript(false);
       }
     },
-    [],
+    [apiFetch],
   );
 
   // Step 1 handler
@@ -139,7 +255,7 @@ export function StudioShell({ initialMode }: StudioShellProps) {
     setExtracting(true);
     setExtractError(null);
     try {
-      const res = await fetch("/api/extract", {
+      const res = await apiFetch("/api/extract", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: targetUrl }),
@@ -155,6 +271,8 @@ export function StudioShell({ initialMode }: StudioShellProps) {
       setProduct(data.product);
       if (data.mode) setMode(data.mode);
       setStoryboard(null);
+      setEstimate(null);
+      setPricingStatus("idle");
       setRenderTask(null);
       setMaxReachedStep((prev) => (prev < 2 ? 2 : prev));
     } catch (err) {
@@ -187,7 +305,7 @@ export function StudioShell({ initialMode }: StudioShellProps) {
     }
   };
 
-  // Parameter change handlers in Step 2 — keep UI duration, acts sum, prompts, and pricing strictly synced
+  // Parameter change handlers in Step 2 — keep UI duration, acts sum, prompts, framing, and pricing strictly synced
   const handleChangeStyle = (nextStyle: AdStyleId) => {
     setStyle(nextStyle);
     if (product) {
@@ -205,7 +323,8 @@ export function StudioShell({ initialMode }: StudioShellProps) {
   const handleChangeAspect = (nextAspect: AspectRatio) => {
     setAspectRatio(nextAspect);
     if (storyboard) {
-      setStoryboard({ ...storyboard, aspectRatio: nextAspect });
+      const synced = syncStoryboardAspectRatio(storyboard, nextAspect, product?.brand);
+      setStoryboard(synced);
       rotateRenderKey();
     }
   };
@@ -219,13 +338,25 @@ export function StudioShell({ initialMode }: StudioShellProps) {
     setResolution(nextRes);
     const effectiveDuration = storyboard?.totalDurationSec ?? durationSec;
     if (storyboard) {
-      setStoryboard({
-        ...storyboard,
-        model: nextModel,
-        resolution: nextRes,
-        totalDurationSec: effectiveDuration,
-      });
+      const updated = syncStoryboardDuration(
+        {
+          ...storyboard,
+          model: nextModel,
+          resolution: nextRes,
+        },
+        effectiveDuration,
+        product?.brand,
+      );
+      setDurationSec(updated.totalDurationSec);
+      setStoryboard(updated);
       rotateRenderKey();
+      void refreshPricing(
+        nextModel,
+        nextRes,
+        updated.totalDurationSec,
+        Boolean(product?.sampleId),
+      );
+      return;
     }
     void refreshPricing(nextModel, nextRes, effectiveDuration, Boolean(product?.sampleId));
   };
@@ -272,9 +403,17 @@ export function StudioShell({ initialMode }: StudioShellProps) {
     }
   };
 
-  // Step 3 submit handler with client + server idempotency protection
+  // Step 3 submit handler with pricing-ready guard & client/server idempotency protection
   const handleSubmitRender = async () => {
-    if (!storyboard || !product || submittingRender) return;
+    if (
+      !storyboard ||
+      !product ||
+      submittingRender ||
+      pricingStatus !== "ready" ||
+      !estimate
+    ) {
+      return;
+    }
     setSubmittingRender(true);
     setStoryboardError(null);
 
@@ -282,7 +421,6 @@ export function StudioShell({ initialMode }: StudioShellProps) {
       rotateRenderKey();
     }
 
-    // Final invariant check before submit: ensure acts sum matches totalDurationSec
     const syncedStoryboard =
       storyboard.acts.reduce((sum, a) => sum + a.durationSec, 0) ===
       storyboard.totalDurationSec
@@ -290,7 +428,7 @@ export function StudioShell({ initialMode }: StudioShellProps) {
         : syncStoryboardDuration(storyboard, durationSec, product.brand);
 
     try {
-      const res = await fetch("/api/render", {
+      const res = await apiFetch("/api/render", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -350,7 +488,7 @@ export function StudioShell({ initialMode }: StudioShellProps) {
           duration: String(renderTask.durationSec),
           idempotencyKey: renderTask.idempotencyKey,
         });
-        const res = await fetch(
+        const res = await apiFetch(
           `/api/render/${encodeURIComponent(renderTask.taskId)}?${qs.toString()}`,
         );
         if (cancelled) return;
@@ -429,7 +567,7 @@ export function StudioShell({ initialMode }: StudioShellProps) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [renderTask, pollAttempt, pollErrorCount, pollExhausted]);
+  }, [renderTask, pollAttempt, pollErrorCount, pollExhausted, apiFetch]);
 
   const handleRetryPolling = () => {
     setPollErrorCount(0);
@@ -480,6 +618,25 @@ export function StudioShell({ initialMode }: StudioShellProps) {
               {mode === "live" ? "Live BeatAPI Mode" : "Demo Mode (Zero Key)"}
             </span>
 
+            {accessTokenRequired && (
+              <button
+                type="button"
+                onClick={() => {
+                  setTokenDraft(accessToken);
+                  setTokenModalOpen(true);
+                }}
+                className={[
+                  "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition",
+                  accessToken
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                    : "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100",
+                ].join(" ")}
+              >
+                <Lock className="h-3 w-3" />
+                {accessToken ? "Access Token Set" : "Enter Access Token"}
+              </button>
+            )}
+
             <a
               href={BEATAPI_LINKS.docs}
               target="_blank"
@@ -502,6 +659,77 @@ export function StudioShell({ initialMode }: StudioShellProps) {
           </div>
         </div>
       </header>
+
+      {/* Optional Access Token Dialog when Live Mode is protected by OPEN_VIDEO_ADS_ACCESS_TOKEN */}
+      {tokenModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Enter Access Token"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-[#E5E7EB] bg-white p-6 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Lock className="h-4 w-4 text-[#111827]" />
+                <h2 className="text-sm font-semibold text-[#111827]">
+                  Live Mode Access Token
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTokenModalOpen(false)}
+                aria-label="Close token dialog"
+                className="rounded-lg p-1 text-[#6B7280] hover:bg-[#F3F4F6] hover:text-[#111827]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-[#4B5563]">
+              {tokenNotice ||
+                "This deployment protects Live Mode with OPEN_VIDEO_ADS_ACCESS_TOKEN. Your token is stored only in browser sessionStorage and sent as X-Access-Token."}
+            </p>
+            <form onSubmit={handleSaveAccessToken} className="mt-4 space-y-3">
+              <input
+                type="password"
+                value={tokenDraft}
+                onChange={(e) => setTokenDraft(e.target.value)}
+                placeholder="Enter server access token"
+                autoFocus
+                className="h-10 w-full rounded-xl border border-[#E5E7EB] bg-[#FAFAFA] px-3 font-mono text-xs text-[#111827] focus:border-[#111827] focus:bg-white focus:outline-none"
+              />
+              <div className="flex items-center justify-between gap-2">
+                {accessToken ? (
+                  <button
+                    type="button"
+                    onClick={handleClearAccessToken}
+                    className="rounded-xl border border-[#E5E7EB] px-3 py-2 text-xs font-medium text-[#6B7280] hover:bg-[#FAFAFA]"
+                  >
+                    Clear Token
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTokenModalOpen(false)}
+                    className="rounded-xl border border-[#E5E7EB] px-3.5 py-2 text-xs font-medium text-[#374151] hover:bg-[#FAFAFA]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-[#111827] px-4 py-2 text-xs font-medium text-white hover:bg-[#1F2937]"
+                  >
+                    Save to Session
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Main Workspace */}
       <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
@@ -559,6 +787,8 @@ export function StudioShell({ initialMode }: StudioShellProps) {
             durationSec={durationSec}
             storyboard={storyboard}
             estimate={estimate}
+            pricingStatus={pricingStatus}
+            pricingError={pricingError}
             generatingScript={generatingScript}
             submittingRender={submittingRender}
             error={storyboardError}
@@ -567,6 +797,14 @@ export function StudioShell({ initialMode }: StudioShellProps) {
             onChangeModel={handleChangeModel}
             onChangeResolution={handleChangeResolution}
             onChangeDuration={handleChangeDuration}
+            onRetryPricing={() =>
+              void refreshPricing(
+                model,
+                resolution,
+                storyboard?.totalDurationSec ?? durationSec,
+                Boolean(product.sampleId),
+              )
+            }
             onRegenerateStoryboard={() =>
               void generateStoryboard({
                 product,
@@ -600,6 +838,8 @@ export function StudioShell({ initialMode }: StudioShellProps) {
               setPollWarning(null);
               setPollExhausted(false);
               setStoryboard(null);
+              setEstimate(null);
+              setPricingStatus("idle");
               setProduct(null);
               setUrlInput("");
               setMaxReachedStep(1);
