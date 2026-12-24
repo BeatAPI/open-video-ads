@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" fill="none">
+  <rect width="800" height="600" fill="#F4F5F7"/>
+  <rect x="40" y="40" width="720" height="520" rx="28" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="2"/>
+  <ellipse cx="400" cy="492" rx="150" ry="22" fill="#E5E7EB" opacity="0.7"/>
+  <!-- Portable Espresso Maker Body -->
+  <rect x="336" y="132" width="128" height="252" rx="26" fill="#18181B"/>
+  <rect x="348" y="144" width="104" height="72" rx="16" fill="#27272A"/>
+  <circle cx="400" cy="180" r="14" fill="#10B981" opacity="0.18"/>
+  <circle cx="400" cy="180" r="6" fill="#10B981"/>
+  <rect x="352" y="236" width="96" height="4" rx="2" fill="#3F3F46"/>
+  <rect x="352" y="250" width="96" height="4" rx="2" fill="#3F3F46"/>
+  <rect x="352" y="264" width="96" height="4" rx="2" fill="#3F3F46"/>
+  <!-- Portafilter Nozzle -->
+  <path d="M354 384H446L432 414H368L354 384Z" fill="#52525B"/>
+  <!-- Espresso Stream & Cup -->
+  <rect x="396" y="414" width="8" height="28" rx="4" fill="#92400E"/>
+  <path d="M352 442H448L438 488C436 494 431 498 424 498H376C369 498 364 494 362 488L352 442Z" fill="#F9FAFB" stroke="#D1D5DB" stroke-width="3"/>
+  <ellipse cx="400" cy="444" rx="42" ry="7" fill="#78350F"/>
+  <!-- Spec badge -->
+  <rect x="72" y="72" width="144" height="32" rx="16" fill="#F3F4F6" stroke="#E5E7EB"/>
+  <text x="90" y="93" fill="#374151" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="600">20 BAR · USB-C</text>
+  <text x="646" y="93" fill="#6B7280" font-family="ui-monospace, monospace" font-size="13" font-weight="500">STUDIO 02</text>
+</svg>

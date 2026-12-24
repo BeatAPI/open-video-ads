@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Next.js
+.next/
+out/
+build/
+
+# Environment variables (never commit secrets)
+.env
+.env.local
+.env.*.local
+
+# Testing & coverage
+coverage/
+
+# Misc
+.DS_Store
+*.log
+*.mp4
+!public/samples/*.mp4
+next-env.d.ts
+*.tsbuildinfo

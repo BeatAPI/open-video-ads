@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" fill="none">
+  <rect width="800" height="600" fill="#F4F5F7"/>
+  <rect x="40" y="40" width="720" height="520" rx="28" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="2"/>
+  <ellipse cx="400" cy="494" rx="132" ry="20" fill="#E5E7EB" opacity="0.7"/>
+  <!-- Titanium Thermal Bottle -->
+  <rect x="366" y="114" width="68" height="36" rx="12" fill="#18181B"/>
+  <rect x="352" y="148" width="96" height="22" rx="8" fill="#27272A"/>
+  <rect x="334" y="168" width="132" height="318" rx="34" fill="#D4D4D8" stroke="#A1A1AA" stroke-width="2"/>
+  <rect x="354" y="182" width="22" height="290" rx="11" fill="#F4F4F5" opacity="0.8"/>
+  <rect x="424" y="182" width="16" height="290" rx="8" fill="#A1A1AA" opacity="0.35"/>
+  <line x1="364" y1="312" x2="436" y2="312" stroke="#71717A" stroke-width="2"/>
+  <text x="377" y="336" fill="#3F3F46" font-family="ui-monospace, monospace" font-size="15" font-weight="700" letter-spacing="2">TI-01</text>
+  <!-- Spec badge -->
+  <rect x="72" y="72" width="168" height="32" rx="16" fill="#F3F4F6" stroke="#E5E7EB"/>
+  <text x="90" y="93" fill="#374151" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="600">GRADE-1 TITANIUM</text>
+  <text x="646" y="93" fill="#6B7280" font-family="ui-monospace, monospace" font-size="13" font-weight="500">STUDIO 03</text>
+</svg>
