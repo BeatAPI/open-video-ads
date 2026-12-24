@@ -14,7 +14,7 @@ import {
   Volume2,
 } from "lucide-react";
 import { AD_STYLES, BEATAPI_LINKS, VIDEO_MODELS, getVideoModelOption } from "@/lib/catalog";
-import { composeVideoPromptFromActs } from "@/lib/storyboard";
+import { updateStoryboardAct } from "@/lib/storyboard";
 import type {
   AdStyleId,
   AppMode,
@@ -81,24 +81,8 @@ export function StoryboardStep({
     patch: Partial<StoryboardAct>,
   ) => {
     if (!storyboard) return;
-    const nextActs = storyboard.acts.map((act, idx) =>
-      idx === actIndex ? { ...act, ...patch } : act,
-    );
-    const totalDurationSec = nextActs.reduce((sum, a) => sum + a.durationSec, 0);
-    const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
-      productTitle: product.title,
-      brand: product.brand,
-      style: storyboard.style,
-      aspectRatio: storyboard.aspectRatio,
-      acts: nextActs,
-    });
-    onUpdateStoryboard({
-      ...storyboard,
-      acts: nextActs,
-      totalDurationSec,
-      combinedVideoPrompt,
-      audioDirection,
-    });
+    const next = updateStoryboardAct(storyboard, actIndex, patch, product.brand);
+    onUpdateStoryboard(next);
   };
 
   return (

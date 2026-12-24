@@ -1,10 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
+import { enforceLiveApiGuard } from "@/lib/access-guard";
 import {
   BeatApiClient,
   BeatApiError,
   getServerBeatApiConfig,
+  sanitizeSensitiveText,
 } from "@/lib/beatapi-client";
-import { createDemoRenderTask } from "@/lib/demo-engine";
+import {
+  createDemoRenderTask,
+  DemoIdempotencyConflictError,
+} from "@/lib/demo-engine";
 import type { ProductBrief, Storyboard } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -45,12 +50,41 @@ export async function POST(request: NextRequest) {
 
   const config = getServerBeatApiConfig();
   if (!config) {
-    const task = createDemoRenderTask({
-      storyboard: body.storyboard,
-      product: body.product,
-      idempotencyKey,
-    });
-    return NextResponse.json({ task, mode: "demo" }, { status: 201 });
+    try {
+      const task = createDemoRenderTask({
+        storyboard: body.storyboard,
+        product: body.product,
+        idempotencyKey,
+      });
+      return NextResponse.json({ task, mode: "demo" }, { status: 201 });
+    } catch (err) {
+      if (err instanceof DemoIdempotencyConflictError) {
+        return NextResponse.json(
+          { error: err.message, code: err.code },
+          { status: 409 },
+        );
+      }
+      return NextResponse.json(
+        { error: "Failed to create demo render task." },
+        { status: 500 },
+      );
+    }
+  }
+
+  const guard = enforceLiveApiGuard({
+    headers: request.headers,
+    scope: "render",
+  });
+  if (!guard.allowed) {
+    return NextResponse.json(
+      { error: guard.error, code: guard.code },
+      {
+        status: guard.status ?? 429,
+        headers: guard.retryAfterSeconds
+          ? { "Retry-After": String(guard.retryAfterSeconds) }
+          : undefined,
+      },
+    );
   }
 
   try {
@@ -64,7 +98,11 @@ export async function POST(request: NextRequest) {
   } catch (err) {
     if (err instanceof BeatApiError) {
       return NextResponse.json(
-        { error: err.message, code: err.code, retryable: err.retryable },
+        {
+          error: sanitizeSensitiveText(err.message, config.apiKey),
+          code: err.code,
+          retryable: err.retryable,
+        },
         { status: err.status >= 400 && err.status < 600 ? err.status : 502 },
       );
     }

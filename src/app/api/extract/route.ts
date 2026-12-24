@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
+import { enforceLiveApiGuard } from "@/lib/access-guard";
 import {
   BeatApiClient,
   BeatApiError,
   getServerBeatApiConfig,
+  sanitizeSensitiveText,
 } from "@/lib/beatapi-client";
 import { findSampleByUrl } from "@/lib/catalog";
 import { extractDemoProduct } from "@/lib/demo-engine";
@@ -61,6 +63,23 @@ export async function POST(request: NextRequest) {
     });
   }
 
+  // Protect live BeatAPI spending with optional access token + per-IP rate limit
+  const guard = enforceLiveApiGuard({
+    headers: request.headers,
+    scope: "extract",
+  });
+  if (!guard.allowed) {
+    return NextResponse.json(
+      { error: guard.error, code: guard.code },
+      {
+        status: guard.status ?? 429,
+        headers: guard.retryAfterSeconds
+          ? { "Retry-After": String(guard.retryAfterSeconds) }
+          : undefined,
+      },
+    );
+  }
+
   try {
     const client = new BeatApiClient(config);
     const product = await client.extractProduct(normalizedUrl);
@@ -72,13 +91,22 @@ export async function POST(request: NextRequest) {
   } catch (err) {
     if (err instanceof BeatApiError) {
       return NextResponse.json(
-        { error: err.message, code: err.code, retryable: err.retryable },
+        {
+          error: sanitizeSensitiveText(err.message, config.apiKey),
+          code: err.code,
+          retryable: err.retryable,
+        },
         { status: err.status >= 400 && err.status < 600 ? err.status : 502 },
       );
     }
+    const safeMsg = sanitizeSensitiveText(
+      err instanceof Error ? err.message : "Failed to extract product page.",
+      config.apiKey,
+    );
+    const isSsrfOrDns = /Blocked SSRF|DNS resolution|Invalid|blocked/i.test(safeMsg);
     return NextResponse.json(
-      { error: "Failed to extract product page." },
-      { status: 500 },
+      { error: safeMsg },
+      { status: isSsrfOrDns ? 400 : 500 },
     );
   }
 }

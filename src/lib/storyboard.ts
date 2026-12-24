@@ -18,6 +18,67 @@ export function splitActDurations(totalDurationSec: number): [number, number, nu
   return [act1, act2, act3];
 }
 
+export function syncStoryboardDuration(
+  storyboard: Storyboard,
+  nextTotalDurationSec: number,
+  brand?: string,
+): Storyboard {
+  const [d1, d2, d3] = splitActDurations(nextTotalDurationSec);
+  const durations = [d1, d2, d3];
+  const nextActs = storyboard.acts.map((act, idx) => ({
+    ...act,
+    durationSec: durations[idx] ?? act.durationSec,
+  }));
+  const totalDurationSec = nextActs.reduce((sum, a) => sum + a.durationSec, 0);
+  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
+    productTitle: storyboard.productTitle,
+    brand: brand || storyboard.productTitle.split(" ")[0] || "Brand",
+    style: storyboard.style,
+    aspectRatio: storyboard.aspectRatio,
+    acts: nextActs,
+  });
+
+  return {
+    ...storyboard,
+    totalDurationSec,
+    acts: nextActs,
+    combinedVideoPrompt,
+    audioDirection,
+  };
+}
+
+export function updateStoryboardAct(
+  storyboard: Storyboard,
+  actIndex: number,
+  patch: Partial<StoryboardAct>,
+  brand?: string,
+): Storyboard {
+  const nextActs = storyboard.acts.map((act, idx) => {
+    if (idx !== actIndex) return act;
+    const nextDuration =
+      typeof patch.durationSec === "number" && Number.isFinite(patch.durationSec)
+        ? Math.max(2, Math.min(10, Math.round(patch.durationSec)))
+        : act.durationSec;
+    return { ...act, ...patch, durationSec: nextDuration };
+  });
+  const totalDurationSec = nextActs.reduce((sum, a) => sum + a.durationSec, 0);
+  const { combinedVideoPrompt, audioDirection } = composeVideoPromptFromActs({
+    productTitle: storyboard.productTitle,
+    brand: brand || storyboard.productTitle.split(" ")[0] || "Brand",
+    style: storyboard.style,
+    aspectRatio: storyboard.aspectRatio,
+    acts: nextActs,
+  });
+
+  return {
+    ...storyboard,
+    acts: nextActs,
+    totalDurationSec,
+    combinedVideoPrompt,
+    audioDirection,
+  };
+}
+
 export function composeVideoPromptFromActs(params: {
   productTitle: string;
   brand: string;

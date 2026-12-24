@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   CheckCircle2,
@@ -12,12 +13,14 @@ import {
   Loader2,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   Terminal,
   Volume2,
   XCircle,
 } from "lucide-react";
 import { BEATAPI_LINKS, getVideoModelOption } from "@/lib/catalog";
+import { buildCliCommand } from "@/lib/shell";
 import type { CostEstimate, ProductBrief, RenderTaskState, Storyboard } from "@/lib/types";
 
 interface RenderStepProps {
@@ -25,6 +28,9 @@ interface RenderStepProps {
   product: ProductBrief;
   storyboard: Storyboard;
   estimate: CostEstimate | null;
+  pollWarning: string | null;
+  pollExhausted: boolean;
+  onRetryPolling: () => void;
   onBackToStoryboard: () => void;
   onStartOver: () => void;
 }
@@ -34,6 +40,9 @@ export function RenderStep({
   product,
   storyboard,
   estimate,
+  pollWarning,
+  pollExhausted,
+  onRetryPolling,
   onBackToStoryboard,
   onStartOver,
 }: RenderStepProps) {
@@ -70,7 +79,24 @@ export function RenderStep({
     actWindows.find((w) => playheadSec >= w.start && playheadSec < w.end) ??
     actWindows[actWindows.length - 1];
 
-  const cliCommand = `npm run cli -- --url "${product.url}" --style ${storyboard.style} --model ${storyboard.model} --aspect ${storyboard.aspectRatio} --duration ${storyboard.totalDurationSec} --out ./ad.mp4`;
+  const cliCommand = useMemo(
+    () =>
+      buildCliCommand({
+        url: product.url,
+        style: storyboard.style,
+        model: storyboard.model,
+        aspectRatio: storyboard.aspectRatio,
+        durationSec: storyboard.totalDurationSec,
+        outPath: "./ad.mp4",
+      }),
+    [
+      product.url,
+      storyboard.style,
+      storyboard.model,
+      storyboard.aspectRatio,
+      storyboard.totalDurationSec,
+    ],
+  );
 
   const envSnippet = `BEATAPI_API_KEY=your_beatapi_key_here`;
 
@@ -159,6 +185,33 @@ export function RenderStep({
                   </div>
                 ))}
               </div>
+
+              {pollWarning && (
+                <div
+                  role="status"
+                  className={[
+                    "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs",
+                    pollExhausted
+                      ? "border-red-200 bg-red-50 text-red-700"
+                      : "border-amber-200 bg-amber-50 text-amber-800",
+                  ].join(" ")}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    {pollWarning}
+                  </span>
+                  {pollExhausted && (
+                    <button
+                      type="button"
+                      onClick={onRetryPolling}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#111827] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#1F2937]"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Retry Polling
+                    </button>
+                  )}
+                </div>
+              )}
 
               <p className="text-xs text-[#6B7280]">
                 Polling every{" "}

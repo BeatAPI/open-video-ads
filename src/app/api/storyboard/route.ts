@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
+import { enforceLiveApiGuard } from "@/lib/access-guard";
 import {
   BeatApiClient,
   BeatApiError,
   getServerBeatApiConfig,
+  sanitizeSensitiveText,
 } from "@/lib/beatapi-client";
 import { generateDemoStoryboard } from "@/lib/demo-engine";
 import { estimatePipelineCost, fetchBeatApiPricing } from "@/lib/pricing";
@@ -69,6 +71,24 @@ export async function POST(request: NextRequest) {
       : 9;
 
   const config = getServerBeatApiConfig();
+  if (config) {
+    const guard = enforceLiveApiGuard({
+      headers: request.headers,
+      scope: "storyboard",
+    });
+    if (!guard.allowed) {
+      return NextResponse.json(
+        { error: guard.error, code: guard.code },
+        {
+          status: guard.status ?? 429,
+          headers: guard.retryAfterSeconds
+            ? { "Retry-After": String(guard.retryAfterSeconds) }
+            : undefined,
+        },
+      );
+    }
+  }
+
   const pricingTable = await fetchBeatApiPricing();
 
   try {
@@ -107,7 +127,11 @@ export async function POST(request: NextRequest) {
   } catch (err) {
     if (err instanceof BeatApiError) {
       return NextResponse.json(
-        { error: err.message, code: err.code, retryable: err.retryable },
+        {
+          error: sanitizeSensitiveText(err.message, config?.apiKey),
+          code: err.code,
+          retryable: err.retryable,
+        },
         { status: err.status >= 400 && err.status < 600 ? err.status : 502 },
       );
     }

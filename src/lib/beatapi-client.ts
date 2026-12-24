@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
 import { getVideoModelOption } from "./catalog";
 import { parseProductFromMarkdown } from "./product-parser";
-import { assertPublicHttpUrl, isSafeHttpsAssetUrl } from "./security";
+import {
+  assertPublicResolvableUrl,
+  isSafeHttpsAssetUrl,
+  type DnsLookupFn,
+} from "./security";
 import {
   buildStoryboardLlmMessages,
   composeVideoPromptFromActs,
@@ -59,18 +63,62 @@ export class BeatApiError extends Error {
   }
 }
 
-export function buildIdempotencyKey(prefix: string, payload: unknown): string {
-  const hash = crypto
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries
+    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`)
+    .join(",")}}`;
+}
+
+export function hashCanonicalPayload(payload: unknown): string {
+  return crypto
     .createHash("sha256")
-    .update(JSON.stringify(payload))
-    .digest("hex")
-    .slice(0, 32);
-  return `${prefix}_${hash}`;
+    .update(canonicalJson(payload))
+    .digest("hex");
+}
+
+export function buildIdempotencyKey(prefix: string, payload: unknown): string {
+  return `${prefix}_${hashCanonicalPayload(payload).slice(0, 32)}`;
+}
+
+/**
+ * Redacts the active API key, Bearer tokens, and common API key prefixes
+ * (sk-*, pk-*, rk-*, beatapi-*) from any upstream error text before logging
+ * or returning errors to callers.
+ */
+export function sanitizeSensitiveText(raw: string, apiKey?: string): string {
+  let result = raw;
+  if (apiKey && apiKey.trim().length > 0) {
+    result = result.split(apiKey.trim()).join("[REDACTED]");
+  }
+  // Redact Authorization: Bearer <token> or bare Bearer <token>
+  result = result.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1[REDACTED]");
+  // Redact common secret key prefixes (e.g., sk-..., sk_live_..., beatapi_...)
+  result = result.replace(
+    /\b(?:sk|pk|rk|ba|beatapi|bt)[-_][A-Za-z0-9_-]{8,}\b/gi,
+    "[REDACTED]",
+  );
+  // Redact key/token assignments in echoed headers or query strings
+  result = result.replace(
+    /((?:api[_-]?key|access[_-]?token|authorization)\s*[:=]\s*["']?)[^\s"',;}\]]+/gi,
+    "$1[REDACTED]",
+  );
+  return result;
 }
 
 // Server-side in-memory idempotency guard to prevent double submission / double billing
-// when clients retry or double-click within the same process window.
+// when clients retry or double-click with the same payload, and reject key reuse with
+// a different payload using HTTP 409 idempotency_conflict.
 interface IdempotentEntry {
+  payloadHash: string;
   promise: Promise<RenderTaskState>;
   createdAt: number;
 }
@@ -90,11 +138,6 @@ function pruneIdempotencyStore(now: number): void {
   }
 }
 
-function sanitizeErrorMessage(raw: string, apiKey: string): string {
-  if (!apiKey) return raw;
-  return raw.split(apiKey).join("[REDACTED]");
-}
-
 async function parseErrorResponse(res: Response, apiKey: string): Promise<BeatApiError> {
   let code = `http_${res.status}`;
   let message = `BeatAPI request failed with status ${res.status}.`;
@@ -110,10 +153,17 @@ async function parseErrorResponse(res: Response, apiKey: string): Promise<BeatAp
     else if (body?.message) message = body.message;
     if (typeof body?.error?.retryable === "boolean") retryable = body.error.retryable;
   } catch {
-    // Keep default message
+    try {
+      const rawText = await res.text();
+      if (rawText.trim()) {
+        message = rawText.trim().slice(0, 300);
+      }
+    } catch {
+      // Keep default message
+    }
   }
 
-  return new BeatApiError(sanitizeErrorMessage(message, apiKey), res.status, code, retryable);
+  return new BeatApiError(sanitizeSensitiveText(message, apiKey), res.status, code, retryable);
 }
 
 interface BeatApiTaskPayload {
@@ -163,6 +213,7 @@ function mapBeatApiTaskToState(params: {
   durationSec: number;
   idempotencyKey: string;
   replayed: boolean;
+  apiKey: string;
 }): RenderTaskState {
   const task = params.payload.data;
   if (!task?.id) {
@@ -217,7 +268,9 @@ function mapBeatApiTaskToState(params: {
     idempotencyKey: params.idempotencyKey,
     replayed: params.replayed,
     errorCode: task.error_code ?? null,
-    errorMessage: task.error_message ?? null,
+    errorMessage: task.error_message
+      ? sanitizeSensitiveText(task.error_message, params.apiKey)
+      : null,
     createdAt: task.created_at
       ? new Date(task.created_at * 1000).toISOString()
       : new Date().toISOString(),
@@ -230,29 +283,50 @@ function mapBeatApiTaskToState(params: {
 export class BeatApiClient {
   private readonly config: BeatApiConfig;
   private readonly fetchImpl: typeof fetch;
+  private readonly dnsLookup?: DnsLookupFn;
 
-  constructor(config: BeatApiConfig, fetchImpl: typeof fetch = fetch) {
+  constructor(
+    config: BeatApiConfig,
+    fetchImpl: typeof fetch = fetch,
+    options?: { dnsLookup?: DnsLookupFn },
+  ) {
     this.config = config;
     this.fetchImpl = fetchImpl;
+    this.dnsLookup = options?.dnsLookup;
   }
 
   async extractProduct(rawUrl: string): Promise<ProductBrief> {
-    const normalizedUrl = assertPublicHttpUrl(rawUrl);
+    const normalizedUrl = await assertPublicResolvableUrl(rawUrl, {
+      lookup: this.dnsLookup,
+    });
     const requestBody = {
       urls: [normalizedUrl],
       format: "markdown",
       max_chars: 12000,
     };
 
-    const res = await this.fetchImpl(`${this.config.apiBaseUrl}/v1/web/read`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.config.apiKey}`,
-        "Content-Type": "application/json",
-        "Idempotency-Key": buildIdempotencyKey("ova_read", requestBody),
-      },
-      body: JSON.stringify(requestBody),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.config.apiBaseUrl}/v1/web/read`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.config.apiKey}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key": buildIdempotencyKey("ova_read", requestBody),
+        },
+        body: JSON.stringify(requestBody),
+      });
+    } catch (err) {
+      throw new BeatApiError(
+        sanitizeSensitiveText(
+          err instanceof Error ? err.message : "Web read network request failed.",
+          this.config.apiKey,
+        ),
+        502,
+        "web_read_network_error",
+        true,
+      );
+    }
 
     if (!res.ok) {
       throw await parseErrorResponse(res, this.config.apiKey);
@@ -265,7 +339,10 @@ export class BeatApiClient {
 
     const page = json.results?.[0];
     if (!page || !page.content) {
-      const reason = json.failed?.[0]?.reason || "Page returned no readable content.";
+      const reason = sanitizeSensitiveText(
+        json.failed?.[0]?.reason || "Page returned no readable content.",
+        this.config.apiKey,
+      );
       throw new BeatApiError(
         `Unable to read product page via BeatAPI web/read: ${reason}`,
         422,
@@ -341,11 +418,16 @@ export class BeatApiClient {
         });
       } catch (err) {
         if (err instanceof BeatApiError) {
-          lastError = err;
-          if (!err.retryable) throw err;
+          lastError = new BeatApiError(
+            sanitizeSensitiveText(err.message, this.config.apiKey),
+            err.status,
+            err.code,
+            err.retryable,
+          );
+          if (!lastError.retryable) throw lastError;
         } else {
           lastError = new BeatApiError(
-            sanitizeErrorMessage(
+            sanitizeSensitiveText(
               err instanceof Error ? err.message : "LLM request failed",
               this.config.apiKey,
             ),
@@ -371,9 +453,17 @@ export class BeatApiClient {
       ? params.storyboard.resolution
       : modelOption.defaultResolution;
 
+    // Ensure duration is derived consistently from storyboard acts / totalDurationSec
+    const actsDuration = params.storyboard.acts.reduce(
+      (sum, act) => sum + Math.max(1, Math.round(act.durationSec || 0)),
+      0,
+    );
     const duration = Math.max(
       4,
-      Math.min(30, Math.round(params.storyboard.totalDurationSec)),
+      Math.min(
+        30,
+        Math.round(actsDuration > 0 ? actsDuration : params.storyboard.totalDurationSec),
+      ),
     );
 
     const recomposed = composeVideoPromptFromActs({
@@ -423,6 +513,7 @@ export class BeatApiClient {
       referenceImageUrl: params.referenceImageUrl,
     });
 
+    const payloadHash = hashCanonicalPayload(body);
     const idempotencyKey = (
       params.idempotencyKey?.trim() || buildIdempotencyKey("ova_video", body)
     ).slice(0, 255);
@@ -432,23 +523,43 @@ export class BeatApiClient {
 
     const existing = liveRenderDedup.get(idempotencyKey);
     if (existing) {
+      if (existing.payloadHash !== payloadHash) {
+        throw new BeatApiError(
+          "Idempotency-Key was already used with a different request payload. Generate a new key for modified render parameters.",
+          409,
+          "idempotency_conflict",
+          false,
+        );
+      }
       const cachedState = await existing.promise;
       return { ...cachedState, replayed: true };
     }
 
     const requestPromise = (async () => {
-      const res = await this.fetchImpl(`${this.config.apiBaseUrl}/v1/videos/tasks`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.config.apiKey}`,
-          "Content-Type": "application/json",
-          "Idempotency-Key": idempotencyKey,
-        },
-        body: JSON.stringify(body),
-      });
+      let res: Response;
+      try {
+        res = await this.fetchImpl(`${this.config.apiBaseUrl}/v1/videos/tasks`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.config.apiKey}`,
+            "Content-Type": "application/json",
+            "Idempotency-Key": idempotencyKey,
+          },
+          body: JSON.stringify(body),
+        });
+      } catch (err) {
+        throw new BeatApiError(
+          sanitizeSensitiveText(
+            err instanceof Error ? err.message : "Video task submission failed.",
+            this.config.apiKey,
+          ),
+          502,
+          "video_network_error",
+          true,
+        );
+      }
 
       if (!res.ok) {
-        // Remove failed entry from dedup table unless 409 conflict (task already running)
         if (res.status !== 409) {
           liveRenderDedup.delete(idempotencyKey);
         }
@@ -466,10 +577,12 @@ export class BeatApiClient {
         durationSec: body.duration as number,
         idempotencyKey,
         replayed: replayedHeader,
+        apiKey: this.config.apiKey,
       });
     })();
 
     liveRenderDedup.set(idempotencyKey, {
+      payloadHash,
       promise: requestPromise,
       createdAt: now,
     });
@@ -494,16 +607,29 @@ export class BeatApiClient {
       throw new BeatApiError("Invalid BeatAPI task ID format.", 400, "invalid_task_id");
     }
 
-    const res = await this.fetchImpl(
-      `${this.config.apiBaseUrl}/v1/tasks/${encodeURIComponent(params.taskId)}`,
-      {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${this.config.apiKey}`,
-          Accept: "application/json",
+    let res: Response;
+    try {
+      res = await this.fetchImpl(
+        `${this.config.apiBaseUrl}/v1/tasks/${encodeURIComponent(params.taskId)}`,
+        {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${this.config.apiKey}`,
+            Accept: "application/json",
+          },
         },
-      },
-    );
+      );
+    } catch (err) {
+      throw new BeatApiError(
+        sanitizeSensitiveText(
+          err instanceof Error ? err.message : "Task poll network error.",
+          this.config.apiKey,
+        ),
+        502,
+        "poll_network_error",
+        true,
+      );
+    }
 
     if (!res.ok) {
       throw await parseErrorResponse(res, this.config.apiKey);
@@ -518,6 +644,7 @@ export class BeatApiClient {
       durationSec: params.durationSec ?? 9,
       idempotencyKey: params.idempotencyKey ?? "",
       replayed: false,
+      apiKey: this.config.apiKey,
     });
   }
 }

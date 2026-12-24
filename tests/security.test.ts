@@ -1,11 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   assertPublicHttpUrl,
+  assertPublicResolvableUrl,
+  isPrivateOrReservedIp,
   isSafeHttpsAssetUrl,
+  safeFetchWithRedirectGuard,
   validatePublicHttpUrl,
+  type DnsLookupFn,
 } from "@/lib/security";
 
-describe("URL validation & SSRF protection", () => {
+describe("URL validation, DNS SSRF & redirect protection", () => {
   it("accepts legitimate public http and https product URLs", () => {
     const res1 = validatePublicHttpUrl("https://shop.example.com/products/anc-pro?ref=ad");
     expect(res1.valid).toBe(true);
@@ -34,9 +38,9 @@ describe("URL validation & SSRF protection", () => {
       "http://[fe80::1]/",
       "http://[fc00::1]/",
       "http://[::ffff:127.0.0.1]/",
-      "http://2130706433/", // decimal 127.0.0.1
-      "http://0x7f000001/", // hex 127.0.0.1
-      "http://0177.0.0.1/", // octal 127.0.0.1
+      "http://2130706433/",
+      "http://0x7f000001/",
+      "http://0177.0.0.1/",
       "http://intranet/dashboard",
     ];
 
@@ -58,5 +62,90 @@ describe("URL validation & SSRF protection", () => {
     expect(isSafeHttpsAssetUrl("http://cdn.example.com/product/hero.jpg")).toBe(false);
     expect(isSafeHttpsAssetUrl("https://192.168.0.5/hero.jpg")).toBe(false);
     expect(() => assertPublicHttpUrl("http://127.0.0.1/test")).toThrow();
+  });
+
+  it("blocks public hostnames that resolve via DNS to private IPv4 or IPv6 addresses", async () => {
+    expect(isPrivateOrReservedIp("93.184.216.34")).toBe(false);
+    expect(isPrivateOrReservedIp("2606:2800:220:1:248:1893:25c8:1946")).toBe(false);
+    expect(isPrivateOrReservedIp("127.0.0.1")).toBe(true);
+    expect(isPrivateOrReservedIp("169.254.169.254")).toBe(true);
+    expect(isPrivateOrReservedIp("::1")).toBe(true);
+    expect(isPrivateOrReservedIp("fc00::1")).toBe(true);
+    expect(isPrivateOrReservedIp("fe80::1")).toBe(true);
+    expect(isPrivateOrReservedIp("::ffff:10.0.0.5")).toBe(true);
+
+    const evilLookup: DnsLookupFn = async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "169.254.169.254", family: 4 },
+    ];
+    await expect(
+      assertPublicResolvableUrl("https://rebind.attacker.example/item", {
+        lookup: evilLookup,
+      }),
+    ).rejects.toThrow(/Blocked SSRF/);
+
+    const evilV6Lookup: DnsLookupFn = async () => [{ address: "::1", family: 6 }];
+    await expect(
+      assertPublicResolvableUrl("https://v6-rebind.attacker.example/item", {
+        lookup: evilV6Lookup,
+      }),
+    ).rejects.toThrow(/Blocked SSRF/);
+
+    const goodLookup: DnsLookupFn = async () => [
+      { address: "93.184.216.34", family: 4 },
+    ];
+    await expect(
+      assertPublicResolvableUrl("https://store.example.com/product", {
+        lookup: goodLookup,
+      }),
+    ).resolves.toBe("https://store.example.com/product");
+  });
+
+  it("re-validates every manual redirect hop and blocks redirects to private hosts or protocol downgrade", async () => {
+    const publicLookup: DnsLookupFn = async () => [
+      { address: "93.184.216.34", family: 4 },
+    ];
+
+    // Redirecting to private IP must be blocked immediately
+    const redirectToMetadata = vi.fn().mockResolvedValue(
+      new Response(null, {
+        status: 302,
+        headers: { Location: "http://169.254.169.254/latest/meta-data/" },
+      }),
+    );
+
+    await expect(
+      safeFetchWithRedirectGuard("https://media.beatapi.io/videos/1.mp4", {
+        requireHttps: true,
+        fetchImpl: redirectToMetadata as unknown as typeof fetch,
+        lookup: publicLookup,
+      }),
+    ).rejects.toThrow();
+    expect(redirectToMetadata).toHaveBeenCalledTimes(1);
+
+    // Legitimate HTTPS-to-HTTPS redirect to public CDN succeeds
+    const validRedirectFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { Location: "https://cdn.beatapi.io/files/video.mp4" },
+        }),
+      )
+      .mockResolvedValueOnce(new Response("mp4-bytes", { status: 200 }));
+
+    const res = await safeFetchWithRedirectGuard(
+      "https://media.beatapi.io/videos/1.mp4",
+      {
+        requireHttps: true,
+        fetchImpl: validRedirectFetch as unknown as typeof fetch,
+        lookup: publicLookup,
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(validRedirectFetch).toHaveBeenCalledTimes(2);
+    expect(validRedirectFetch.mock.calls[0]?.[1]).toMatchObject({
+      redirect: "manual",
+    });
   });
 });

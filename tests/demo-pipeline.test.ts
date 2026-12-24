@@ -3,10 +3,12 @@ import { SAMPLE_PRODUCTS } from "@/lib/catalog";
 import {
   clearDemoTaskStore,
   createDemoRenderTask,
+  DemoIdempotencyConflictError,
   extractDemoProduct,
   generateDemoStoryboard,
   getDemoRenderTask,
 } from "@/lib/demo-engine";
+import { syncStoryboardDuration } from "@/lib/storyboard";
 
 describe("Zero-key Demo Mode end-to-end pipeline", () => {
   beforeEach(() => {
@@ -51,7 +53,7 @@ describe("Zero-key Demo Mode end-to-end pipeline", () => {
     expect(task.status).toBe("queued");
     expect(task.replayed).toBe(false);
 
-    // Repeating same idempotency key returns existing task without creating a duplicate
+    // Repeating same idempotency key with same payload returns existing task
     const replayed = createDemoRenderTask({
       storyboard,
       product,
@@ -60,6 +62,17 @@ describe("Zero-key Demo Mode end-to-end pipeline", () => {
     });
     expect(replayed.taskId).toBe(task.taskId);
     expect(replayed.replayed).toBe(true);
+
+    // Repeating same idempotency key with a DIFFERENT payload throws 409 conflict
+    const modified = syncStoryboardDuration(storyboard, 6, product.brand);
+    expect(() =>
+      createDemoRenderTask({
+        storyboard: modified,
+        product,
+        idempotencyKey: "demo-idem-key-1",
+        nowMs: t0 + 300,
+      }),
+    ).toThrow(DemoIdempotencyConflictError);
 
     // Progress through queued -> processing -> succeeded
     const mid = getDemoRenderTask(task.taskId, t0 + 1500);

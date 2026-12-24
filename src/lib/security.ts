@@ -1,8 +1,16 @@
+import { lookup as nodeDnsLookup } from "node:dns/promises";
+import net from "node:net";
+
 export interface UrlValidationResult {
   valid: boolean;
   normalizedUrl?: string;
   error?: string;
 }
+
+export type DnsLookupFn = (
+  hostname: string,
+  options: { all: true },
+) => Promise<Array<{ address: string; family: number }>>;
 
 const MAX_URL_LENGTH = 2048;
 
@@ -67,7 +75,7 @@ function parseNumericIpv4(hostname: string): [number, number, number, number] | 
   return [octets[0], octets[1], octets[2], octets[3]];
 }
 
-function isPrivateOrReservedIpv4([a, b, c]: [number, number, number, number]): boolean {
+export function isPrivateOrReservedIpv4([a, b, c]: [number, number, number, number]): boolean {
   if (a === 0) return true; // 0.0.0.0/8
   if (a === 10) return true; // 10.0.0.0/8
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
@@ -82,6 +90,94 @@ function isPrivateOrReservedIpv4([a, b, c]: [number, number, number, number]): b
   if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
   if (a >= 224) return true; // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
   return false;
+}
+
+function expandIpv6ToGroups(ip: string): number[] | null {
+  const cleaned = ip.toLowerCase().split("%")[0];
+  // Handle IPv4-mapped IPv6 e.g. ::ffff:127.0.0.1
+  const lastColon = cleaned.lastIndexOf(":");
+  let working = cleaned;
+  if (lastColon !== -1 && cleaned.slice(lastColon + 1).includes(".")) {
+    const ipv4 = parseNumericIpv4(cleaned.slice(lastColon + 1));
+    if (!ipv4) return null;
+    const hi = ((ipv4[0] << 8) | ipv4[1]).toString(16);
+    const lo = ((ipv4[2] << 8) | ipv4[3]).toString(16);
+    working = `${cleaned.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const halves = working.split("::");
+  if (halves.length > 2) return null;
+
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (halves.length === 2 && missing < 0) return null;
+
+  const fullParts =
+    halves.length === 2
+      ? [...left, ...Array<string>(missing).fill("0"), ...right]
+      : left;
+  if (fullParts.length !== 8) return null;
+
+  const groups: number[] = [];
+  for (const part of fullParts) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    groups.push(Number.parseInt(part, 16));
+  }
+  return groups;
+}
+
+export function isPrivateOrReservedIpv6(ip: string): boolean {
+  const groups = expandIpv6ToGroups(ip);
+  if (!groups) return true; // fail closed on unparseable IPv6
+
+  const allZero = groups.every((g) => g === 0);
+  if (allZero) return true; // :: unspecified
+
+  const isLoopback =
+    groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
+  if (isLoopback) return true; // ::1 loopback
+
+  // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96)
+  const isV4Mapped =
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    (groups[5] === 0xffff || groups[5] === 0);
+  if (isV4Mapped) {
+    const octets: [number, number, number, number] = [
+      (groups[6] >>> 8) & 0xff,
+      groups[6] & 0xff,
+      (groups[7] >>> 8) & 0xff,
+      groups[7] & 0xff,
+    ];
+    return isPrivateOrReservedIpv4(octets);
+  }
+
+  const first = groups[0];
+  if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique Local
+  if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 Link-Local
+  if ((first & 0xffc0) === 0xfec0) return true; // fec0::/10 Deprecated Site-Local
+  if ((first & 0xff00) === 0xff00) return true; // ff00::/8 Multicast
+  if (first === 0x2001 && groups[1] === 0x0db8) return true; // 2001:db8::/32 Documentation
+  if (first === 0x0064 && groups[1] === 0xff9b) return true; // 64:ff9b::/96 NAT64
+
+  return false;
+}
+
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const family = net.isIP(ip);
+  if (family === 4) {
+    const octets = parseNumericIpv4(ip);
+    return !octets || isPrivateOrReservedIpv4(octets);
+  }
+  if (family === 6) {
+    return isPrivateOrReservedIpv6(ip);
+  }
+  return true;
 }
 
 function isIpv6Literal(hostname: string): boolean {
@@ -196,4 +292,96 @@ export function assertPublicHttpUrl(
 
 export function isSafeHttpsAssetUrl(rawUrl: string): boolean {
   return validatePublicHttpUrl(rawUrl, { requireHttps: true }).valid;
+}
+
+/**
+ * Deep SSRF check: validates URL syntax/hostname AND resolves DNS A/AAAA records
+ * to verify every resolved IP belongs to public routable space.
+ */
+export async function assertPublicResolvableUrl(
+  rawInput: string,
+  options?: {
+    requireHttps?: boolean;
+    lookup?: DnsLookupFn;
+  },
+): Promise<string> {
+  const normalizedUrl = assertPublicHttpUrl(rawInput, {
+    requireHttps: options?.requireHttps,
+  });
+  const hostname = new URL(normalizedUrl).hostname;
+  const lookupFn: DnsLookupFn = options?.lookup ?? nodeDnsLookup;
+
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await lookupFn(hostname, { all: true });
+  } catch {
+    throw new Error(`DNS resolution failed for host "${hostname}".`);
+  }
+
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error(`Host "${hostname}" did not resolve to any IP address.`);
+  }
+
+  for (const record of records) {
+    if (isPrivateOrReservedIp(record.address)) {
+      throw new Error(
+        `Blocked SSRF target: host "${hostname}" resolved to non-public IP ${record.address}.`,
+      );
+    }
+  }
+
+  return normalizedUrl;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Performs a fetch with redirect: "manual", verifying every hop (initial URL and
+ * each Location target) through full URL + DNS public-IP SSRF checks.
+ */
+export async function safeFetchWithRedirectGuard(
+  rawUrl: string,
+  options?: {
+    requireHttps?: boolean;
+    maxRedirects?: number;
+    fetchImpl?: typeof fetch;
+    lookup?: DnsLookupFn;
+    init?: RequestInit;
+  },
+): Promise<Response> {
+  const maxRedirects = options?.maxRedirects ?? 5;
+  const fetchImpl = options?.fetchImpl ?? fetch;
+
+  let currentUrl = await assertPublicResolvableUrl(rawUrl, {
+    requireHttps: options?.requireHttps,
+    lookup: options?.lookup,
+  });
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const response = await fetchImpl(currentUrl, {
+      ...options?.init,
+      redirect: "manual",
+    });
+
+    if (!REDIRECT_STATUSES.has(response.status)) {
+      return response;
+    }
+
+    if (hop === maxRedirects) {
+      throw new Error(`Too many redirects (exceeded ${maxRedirects} hops).`);
+    }
+
+    const location = response.headers.get("location");
+    if (!location) {
+      throw new Error("Redirect response is missing a Location header.");
+    }
+
+    const resolvedTarget = new URL(location, currentUrl).toString();
+    currentUrl = await assertPublicResolvableUrl(resolvedTarget, {
+      requireHttps: options?.requireHttps,
+      lookup: options?.lookup,
+    });
+  }
+
+  throw new Error("Redirect guard exhausted.");
 }

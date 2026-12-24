@@ -3,6 +3,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Clapperboard, ExternalLink, KeyRound, Sparkles } from "lucide-react";
 import { BEATAPI_LINKS, getVideoModelOption } from "@/lib/catalog";
+import {
+  computePollBackoffMs,
+  isRetryablePollStatus,
+  MAX_TRANSIENT_POLL_ERRORS,
+} from "@/lib/polling";
+import { syncStoryboardDuration } from "@/lib/storyboard";
 import type {
   AdStyleId,
   AppMode,
@@ -45,12 +51,20 @@ export function StudioShell({ initialMode }: StudioShellProps) {
   const [generatingScript, setGeneratingScript] = useState(false);
   const [storyboardError, setStoryboardError] = useState<string | null>(null);
 
-  // Step 3 state
+  // Step 3 state + resilient polling state
   const [submittingRender, setSubmittingRender] = useState(false);
   const [renderTask, setRenderTask] = useState<RenderTaskState | null>(null);
+  const [pollAttempt, setPollAttempt] = useState(0);
+  const [pollErrorCount, setPollErrorCount] = useState(0);
+  const [pollWarning, setPollWarning] = useState<string | null>(null);
+  const [pollExhausted, setPollExhausted] = useState(false);
 
   // Idempotency token per storyboard revision to guard against double-click / double charge
   const renderKeyRef = useRef<string>("");
+
+  const rotateRenderKey = () => {
+    renderKeyRef.current = `ova_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  };
 
   const refreshPricing = useCallback(
     async (
@@ -104,9 +118,11 @@ export function StudioShell({ initialMode }: StudioShellProps) {
           throw new Error(data.error || "Failed to generate storyboard.");
         }
         setStoryboard(data.storyboard);
+        setDurationSec(data.storyboard.totalDurationSec);
+        setResolution(data.storyboard.resolution);
         if (data.estimate) setEstimate(data.estimate);
         if (data.mode) setMode(data.mode);
-        renderKeyRef.current = `ova_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        rotateRenderKey();
       } catch (err) {
         setStoryboardError(
           err instanceof Error ? err.message : "Failed to generate storyboard.",
@@ -162,11 +178,16 @@ export function StudioShell({ initialMode }: StudioShellProps) {
         durationSec,
       });
     } else {
-      await refreshPricing(model, resolution, durationSec, Boolean(product.sampleId));
+      await refreshPricing(
+        model,
+        resolution,
+        storyboard.totalDurationSec,
+        Boolean(product.sampleId),
+      );
     }
   };
 
-  // Parameter change handlers in Step 2
+  // Parameter change handlers in Step 2 — keep UI duration, acts sum, prompts, and pricing strictly synced
   const handleChangeStyle = (nextStyle: AdStyleId) => {
     setStyle(nextStyle);
     if (product) {
@@ -185,7 +206,7 @@ export function StudioShell({ initialMode }: StudioShellProps) {
     setAspectRatio(nextAspect);
     if (storyboard) {
       setStoryboard({ ...storyboard, aspectRatio: nextAspect });
-      renderKeyRef.current = `ova_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      rotateRenderKey();
     }
   };
 
@@ -196,29 +217,59 @@ export function StudioShell({ initialMode }: StudioShellProps) {
       : opt.defaultResolution;
     setModel(nextModel);
     setResolution(nextRes);
+    const effectiveDuration = storyboard?.totalDurationSec ?? durationSec;
     if (storyboard) {
-      setStoryboard({ ...storyboard, model: nextModel, resolution: nextRes });
-      renderKeyRef.current = `ova_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      setStoryboard({
+        ...storyboard,
+        model: nextModel,
+        resolution: nextRes,
+        totalDurationSec: effectiveDuration,
+      });
+      rotateRenderKey();
     }
-    void refreshPricing(nextModel, nextRes, durationSec, Boolean(product?.sampleId));
+    void refreshPricing(nextModel, nextRes, effectiveDuration, Boolean(product?.sampleId));
   };
 
   const handleChangeResolution = (nextRes: VideoResolution) => {
     setResolution(nextRes);
+    const effectiveDuration = storyboard?.totalDurationSec ?? durationSec;
     if (storyboard) {
       setStoryboard({ ...storyboard, resolution: nextRes });
-      renderKeyRef.current = `ova_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      rotateRenderKey();
     }
-    void refreshPricing(model, nextRes, durationSec, Boolean(product?.sampleId));
+    void refreshPricing(model, nextRes, effectiveDuration, Boolean(product?.sampleId));
   };
 
   const handleChangeDuration = (nextDuration: number) => {
-    setDurationSec(nextDuration);
     if (storyboard) {
-      setStoryboard({ ...storyboard, totalDurationSec: nextDuration });
-      renderKeyRef.current = `ova_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const synced = syncStoryboardDuration(storyboard, nextDuration, product?.brand);
+      setDurationSec(synced.totalDurationSec);
+      setStoryboard(synced);
+      rotateRenderKey();
+      void refreshPricing(
+        synced.model,
+        synced.resolution,
+        synced.totalDurationSec,
+        Boolean(product?.sampleId),
+      );
+      return;
     }
+    setDurationSec(nextDuration);
     void refreshPricing(model, resolution, nextDuration, Boolean(product?.sampleId));
+  };
+
+  const handleUpdateStoryboard = (next: Storyboard) => {
+    setStoryboard(next);
+    rotateRenderKey();
+    if (next.totalDurationSec !== durationSec) {
+      setDurationSec(next.totalDurationSec);
+      void refreshPricing(
+        next.model,
+        next.resolution,
+        next.totalDurationSec,
+        Boolean(product?.sampleId),
+      );
+    }
   };
 
   // Step 3 submit handler with client + server idempotency protection
@@ -228,8 +279,15 @@ export function StudioShell({ initialMode }: StudioShellProps) {
     setStoryboardError(null);
 
     if (!renderKeyRef.current) {
-      renderKeyRef.current = `ova_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      rotateRenderKey();
     }
+
+    // Final invariant check before submit: ensure acts sum matches totalDurationSec
+    const syncedStoryboard =
+      storyboard.acts.reduce((sum, a) => sum + a.durationSec, 0) ===
+      storyboard.totalDurationSec
+        ? storyboard
+        : syncStoryboardDuration(storyboard, durationSec, product.brand);
 
     try {
       const res = await fetch("/api/render", {
@@ -239,7 +297,7 @@ export function StudioShell({ initialMode }: StudioShellProps) {
           "Idempotency-Key": renderKeyRef.current,
         },
         body: JSON.stringify({
-          storyboard,
+          storyboard: syncedStoryboard,
           product,
           referenceImageUrl: product.selectedImage,
           idempotencyKey: renderKeyRef.current,
@@ -253,7 +311,13 @@ export function StudioShell({ initialMode }: StudioShellProps) {
       if (!res.ok || !data.task) {
         throw new Error(data.error || "Failed to start video render task.");
       }
+      setStoryboard(syncedStoryboard);
+      setDurationSec(syncedStoryboard.totalDurationSec);
       setRenderTask(data.task);
+      setPollErrorCount(0);
+      setPollWarning(null);
+      setPollExhausted(false);
+      setPollAttempt(1);
       if (data.mode) setMode(data.mode);
       setStep(3);
       setMaxReachedStep(3);
@@ -266,12 +330,17 @@ export function StudioShell({ initialMode }: StudioShellProps) {
     }
   };
 
-  // Poll render task status following BeatAPI poll_after_seconds
+  // Resilient polling with exponential backoff on transient 5xx/429/network errors
   useEffect(() => {
-    if (!renderTask) return;
+    if (!renderTask || pollExhausted) return;
     if (renderTask.status === "succeeded" || renderTask.status === "failed") return;
 
-    const waitMs = Math.max(1000, (renderTask.pollAfterSeconds || 2) * 1000);
+    const waitMs = computePollBackoffMs({
+      baseSeconds: renderTask.pollAfterSeconds || 2,
+      consecutiveErrors: pollErrorCount,
+    });
+
+    let cancelled = false;
     const timer = window.setTimeout(async () => {
       try {
         const qs = new URLSearchParams({
@@ -284,18 +353,90 @@ export function StudioShell({ initialMode }: StudioShellProps) {
         const res = await fetch(
           `/api/render/${encodeURIComponent(renderTask.taskId)}?${qs.toString()}`,
         );
-        if (!res.ok) return;
+        if (cancelled) return;
+
+        if (!res.ok) {
+          if (isRetryablePollStatus(res.status)) {
+            const nextErrors = pollErrorCount + 1;
+            if (nextErrors >= MAX_TRANSIENT_POLL_ERRORS) {
+              setPollErrorCount(nextErrors);
+              setPollExhausted(true);
+              setPollWarning(
+                `Status check failed ${nextErrors} times in a row (HTTP ${res.status}). Your render task may still be running on BeatAPI — click Retry Polling without re-submitting.`,
+              );
+              return;
+            }
+            const nextBackoffSec = Math.round(
+              computePollBackoffMs({
+                baseSeconds: renderTask.pollAfterSeconds || 2,
+                consecutiveErrors: nextErrors,
+              }) / 1000,
+            );
+            setPollErrorCount(nextErrors);
+            setPollWarning(
+              `Transient polling error (HTTP ${res.status}, retry ${nextErrors}/${MAX_TRANSIENT_POLL_ERRORS}) — retrying automatically in ${nextBackoffSec}s...`,
+            );
+            setPollAttempt((n) => n + 1);
+            return;
+          }
+
+          let errMsg = `Polling stopped with HTTP ${res.status}.`;
+          try {
+            const errJson = (await res.json()) as { error?: string };
+            if (errJson.error) errMsg = errJson.error;
+          } catch {
+            // Keep default message
+          }
+          setPollExhausted(true);
+          setPollWarning(errMsg);
+          return;
+        }
+
         const data = (await res.json()) as { task?: RenderTaskState };
+        if (cancelled) return;
+
         if (data.task) {
+          setPollErrorCount(0);
+          setPollWarning(null);
+          setPollExhausted(false);
           setRenderTask(data.task);
+          if (data.task.status !== "succeeded" && data.task.status !== "failed") {
+            setPollAttempt((n) => n + 1);
+          }
+        } else {
+          setPollAttempt((n) => n + 1);
         }
       } catch {
-        // Retry automatically on next render cycle
+        if (cancelled) return;
+        const nextErrors = pollErrorCount + 1;
+        if (nextErrors >= MAX_TRANSIENT_POLL_ERRORS) {
+          setPollErrorCount(nextErrors);
+          setPollExhausted(true);
+          setPollWarning(
+            `Network polling timed out after ${nextErrors} retries. Click Retry Polling to check your task status safely without creating a duplicate render.`,
+          );
+          return;
+        }
+        setPollErrorCount(nextErrors);
+        setPollWarning(
+          `Network interruption while polling (retry ${nextErrors}/${MAX_TRANSIENT_POLL_ERRORS}) — retrying automatically...`,
+        );
+        setPollAttempt((n) => n + 1);
       }
     }, waitMs);
 
-    return () => window.clearTimeout(timer);
-  }, [renderTask]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [renderTask, pollAttempt, pollErrorCount, pollExhausted]);
+
+  const handleRetryPolling = () => {
+    setPollErrorCount(0);
+    setPollExhausted(false);
+    setPollWarning("Resuming status check...");
+    setPollAttempt((n) => n + 1);
+  };
 
   return (
     <div className="min-h-screen bg-[#FAFAFA] text-[#111827]">
@@ -436,10 +577,7 @@ export function StudioShell({ initialMode }: StudioShellProps) {
                 durationSec,
               })
             }
-            onUpdateStoryboard={(next) => {
-              setStoryboard(next);
-              renderKeyRef.current = `ova_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-            }}
+            onUpdateStoryboard={handleUpdateStoryboard}
             onBack={() => setStep(1)}
             onSubmitRender={() => void handleSubmitRender()}
           />
@@ -451,10 +589,16 @@ export function StudioShell({ initialMode }: StudioShellProps) {
             product={product}
             storyboard={storyboard}
             estimate={estimate}
+            pollWarning={pollWarning}
+            pollExhausted={pollExhausted}
+            onRetryPolling={handleRetryPolling}
             onBackToStoryboard={() => setStep(2)}
             onStartOver={() => {
               setStep(1);
               setRenderTask(null);
+              setPollErrorCount(0);
+              setPollWarning(null);
+              setPollExhausted(false);
               setStoryboard(null);
               setProduct(null);
               setUrlInput("");

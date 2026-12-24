@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { hashCanonicalPayload } from "./beatapi-client";
 import { findSampleByUrl, SAMPLE_PRODUCTS } from "./catalog";
 import { deriveBrandFromUrl, deriveTitleFromUrl } from "./product-parser";
 import { assertPublicHttpUrl } from "./security";
@@ -18,8 +19,23 @@ interface StoredDemoTask {
   startedAtMs: number;
 }
 
+interface StoredDemoIdempotency {
+  taskId: string;
+  payloadHash: string;
+}
+
+export class DemoIdempotencyConflictError extends Error {
+  readonly status = 409;
+  readonly code = "idempotency_conflict";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "DemoIdempotencyConflictError";
+  }
+}
+
 const demoTasksById = new Map<string, StoredDemoTask>();
-const demoTasksByIdempotency = new Map<string, string>();
+const demoTasksByIdempotency = new Map<string, StoredDemoIdempotency>();
 
 export function clearDemoTaskStore(): void {
   demoTasksById.clear();
@@ -95,24 +111,34 @@ export function createDemoRenderTask(params: {
   nowMs?: number;
 }): RenderTaskState {
   const nowMs = params.nowMs ?? Date.now();
-  const key =
-    params.idempotencyKey?.trim() ||
-    `demo_${crypto
-      .createHash("sha256")
-      .update(
-        JSON.stringify({
-          url: params.storyboard.productUrl,
-          model: params.storyboard.model,
-          aspectRatio: params.storyboard.aspectRatio,
-          acts: params.storyboard.acts,
-        }),
-      )
-      .digest("hex")
-      .slice(0, 24)}`;
+  const actsDuration = params.storyboard.acts.reduce(
+    (sum, a) => sum + Math.max(1, Math.round(a.durationSec || 0)),
+    0,
+  );
+  const effectiveDuration =
+    actsDuration > 0 ? actsDuration : params.storyboard.totalDurationSec;
 
-  const existingId = demoTasksByIdempotency.get(key);
-  if (existingId) {
-    const existing = demoTasksById.get(existingId);
+  const payloadFingerprint = {
+    url: params.storyboard.productUrl,
+    model: params.storyboard.model,
+    aspectRatio: params.storyboard.aspectRatio,
+    resolution: params.storyboard.resolution,
+    durationSec: effectiveDuration,
+    acts: params.storyboard.acts,
+  };
+  const payloadHash = hashCanonicalPayload(payloadFingerprint);
+
+  const key =
+    params.idempotencyKey?.trim() || `demo_${payloadHash.slice(0, 24)}`;
+
+  const existingRecord = demoTasksByIdempotency.get(key);
+  if (existingRecord) {
+    if (existingRecord.payloadHash !== payloadHash) {
+      throw new DemoIdempotencyConflictError(
+        "Idempotency-Key was already used with a different request payload.",
+      );
+    }
+    const existing = demoTasksById.get(existingRecord.taskId);
     if (existing) {
       return { ...computeDemoProgress(existing, nowMs), replayed: true };
     }
@@ -128,7 +154,7 @@ export function createDemoRenderTask(params: {
     model: params.storyboard.model,
     aspectRatio: params.storyboard.aspectRatio,
     resolution: params.storyboard.resolution,
-    durationSec: params.storyboard.totalDurationSec,
+    durationSec: effectiveDuration,
     progressPct: 16,
     pollAfterSeconds: 1,
     typicalSeconds: { p50: 4, p90: 6 },
@@ -143,12 +169,15 @@ export function createDemoRenderTask(params: {
     errorMessage: null,
     createdAt: nowIso,
     updatedAt: nowIso,
-    storyboardSnapshot: params.storyboard,
+    storyboardSnapshot: {
+      ...params.storyboard,
+      totalDurationSec: effectiveDuration,
+    },
     productSnapshot: params.product,
   };
 
   demoTasksById.set(taskId, { state: initial, startedAtMs: nowMs });
-  demoTasksByIdempotency.set(key, taskId);
+  demoTasksByIdempotency.set(key, { taskId, payloadHash });
   return initial;
 }
 

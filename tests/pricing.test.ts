@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { BEATAPI_LINKS } from "@/lib/catalog";
 import {
   clearPricingCache,
   estimatePipelineCost,
@@ -95,5 +96,11 @@ describe("BeatAPI live pricing & cost estimator", () => {
     const renderLine = estimate.breakdown.find((b) => b.step === "render");
     expect(renderLine?.estimatedUsd).toBeCloseTo(3.876984, 5);
     expect(estimate.breakdown.find((b) => b.step === "extract")?.estimatedUsd).toBe(0);
+
+    // Verify Seedance 2.6 720p snapshot and canonical docs link
+    expect(FALLBACK_PRICING_SNAPSHOT.specsById["seedance-2.6-720p"]?.beatapiUsd).toBe(
+      1.570248,
+    );
+    expect(BEATAPI_LINKS.seedance26).toBe("https://beatapi.io/seedance-2.6-api");
   });
 });

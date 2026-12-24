@@ -39,7 +39,7 @@ export const FALLBACK_PRICING_SNAPSHOT: NormalizedPricingTable = {
     "muse-video-2-720p": { beatapiUsd: 0.08, spec: "8 sec · 720p" },
     "seedance-2.6-flash-720p": { beatapiUsd: 0.653112, spec: "8 sec · 720p" },
     "seedance-2.6-flash-1080p": { beatapiUsd: 1.313172, spec: "8 sec · 1080p" },
-    "seedance-2.6-720p": { beatapiUsd: 1.938492, spec: "8 sec · 720p" },
+    "seedance-2.6-720p": { beatapiUsd: 1.570248, spec: "8 sec · 720p" },
     "seedance-2.6-1080p": { beatapiUsd: 3.876984, spec: "8 sec · 1080p" },
     "deepseek-v4.1-flash-input": {
       beatapiUsd: 0.075,

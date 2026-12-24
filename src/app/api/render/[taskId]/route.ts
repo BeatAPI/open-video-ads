@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
+import { enforceLiveApiGuard } from "@/lib/access-guard";
 import {
   BeatApiClient,
   BeatApiError,
   getServerBeatApiConfig,
+  sanitizeSensitiveText,
 } from "@/lib/beatapi-client";
 import { getDemoRenderTask } from "@/lib/demo-engine";
 import type { AspectRatio, VideoModelId, VideoResolution } from "@/lib/types";
@@ -40,6 +42,22 @@ export async function GET(
     );
   }
 
+  const guard = enforceLiveApiGuard({
+    headers: request.headers,
+    scope: "poll",
+  });
+  if (!guard.allowed) {
+    return NextResponse.json(
+      { error: guard.error, code: guard.code },
+      {
+        status: guard.status ?? 429,
+        headers: guard.retryAfterSeconds
+          ? { "Retry-After": String(guard.retryAfterSeconds) }
+          : undefined,
+      },
+    );
+  }
+
   const sp = request.nextUrl.searchParams;
   try {
     const client = new BeatApiClient(config);
@@ -55,7 +73,11 @@ export async function GET(
   } catch (err) {
     if (err instanceof BeatApiError) {
       return NextResponse.json(
-        { error: err.message, code: err.code, retryable: err.retryable },
+        {
+          error: sanitizeSensitiveText(err.message, config.apiKey),
+          code: err.code,
+          retryable: err.retryable,
+        },
         { status: err.status >= 400 && err.status < 600 ? err.status : 502 },
       );
     }

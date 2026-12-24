@@ -7,7 +7,7 @@ export const BEATAPI_LINKS = {
   pricing: "https://beatapi.io/pricing",
   pricingApi: "https://api.beatapi.io/v1/pricing",
   museVideo2: "https://beatapi.io/muse-video-2-api",
-  seedance26: "https://beatapi.io/seedance-2-6-api",
+  seedance26: "https://beatapi.io/seedance-2.6-api",
 } as const;
 
 export const VIDEO_MODELS: VideoModelOption[] = [

@@ -10,7 +10,10 @@ import {
   getDemoRenderTask,
 } from "../src/lib/demo-engine";
 import { estimatePipelineCost, fetchBeatApiPricing } from "../src/lib/pricing";
-import { assertPublicHttpUrl } from "../src/lib/security";
+import {
+  assertPublicHttpUrl,
+  safeFetchWithRedirectGuard,
+} from "../src/lib/security";
 import type {
   AdStyleId,
   AspectRatio,
@@ -295,8 +298,11 @@ async function main(): Promise<void> {
     throw new Error("Task succeeded without an output video URL.");
   }
 
-  console.log(`  Downloading rendered MP4 from BeatAPI...`);
-  const videoRes = await fetch(task.videoUrl);
+  console.log(`  Downloading rendered MP4 from BeatAPI (SSRF + redirect guarded)...`);
+  const videoRes = await safeFetchWithRedirectGuard(task.videoUrl, {
+    requireHttps: true,
+    maxRedirects: 5,
+  });
   if (!videoRes.ok) {
     throw new Error(`Failed to download MP4 (${videoRes.status}). Direct URL: ${task.videoUrl}`);
   }
