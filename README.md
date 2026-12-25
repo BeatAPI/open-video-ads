@@ -32,6 +32,7 @@ cp .env.example .env.local
 npm run dev
 ```
 [GitBook guide: Turn a product URL into a three-act video ad](https://beatapi.gitbook.io/beatapi/use-cases/ecommerce-video-ads-pipeline)
+
 ---
 
 ## Why 1 BeatAPI Key Replaces 3 Subscriptions
